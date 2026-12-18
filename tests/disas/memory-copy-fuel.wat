@@ -33,8 +33,8 @@
 ;; @001e                               brif v10, block2, block3(v8)
 ;;
 ;;                                 block2:
-;;                                     v59 = iadd.i64 v6, v7  ; v7 = 1
-;; @001e                               store notrap aligned region2 v59, v5
+;;                                     v67 = iadd.i64 v6, v7  ; v7 = 1
+;; @001e                               store notrap aligned region2 v67, v5
 ;; @001e                               v12 = call fn0(v0)
 ;; @001e                               v14 = load.i64 notrap aligned region2 v5
 ;; @001e                               jump block3(v14)
@@ -44,9 +44,9 @@
 ;; @0025                               v21 = iadd v19, v20  ; v20 = 4
 ;; @0025                               v18 = uextend.i64 v4
 ;; @0025                               v22 = iadd v21, v18
-;;                                     v60 = iconst.i64 0
-;;                                     v61 = icmp sge v22, v60  ; v60 = 0
-;; @0025                               brif v61, block4, block5(v22)
+;;                                     v68 = iconst.i64 0
+;;                                     v69 = icmp sge v22, v68  ; v68 = 0
+;; @0025                               brif v69, block4, block5(v22)
 ;;
 ;;                                 block4:
 ;; @0025                               store.i64 notrap aligned region2 v22, v5
@@ -54,23 +54,28 @@
 ;; @0025                               v28 = load.i64 notrap aligned region2 v5
 ;; @0025                               jump block5(v28)
 ;;
-;;                                 block5(v55: i64):
+;;                                 block5(v63: i64):
 ;; @0025                               v29 = load.i64 notrap aligned region4 v0+64
 ;; @0025                               v30 = uextend.i64 v2
 ;; @0025                               v34 = iadd v30, v18
 ;; @0025                               v35 = icmp ugt v34, v29
 ;; @0025                               trapnz v35, heap_oob
-;; @0025                               v42 = uextend.i64 v3
-;; @0025                               v46 = iadd v42, v18
-;; @0025                               v47 = icmp ugt v46, v29
-;; @0025                               trapnz v47, heap_oob
+;; @0025                               v44 = uextend.i64 v3
+;; @0025                               v48 = iadd v44, v18
+;; @0025                               v49 = icmp ugt v48, v29
+;; @0025                               trapnz v49, heap_oob
 ;; @0025                               v36 = load.i64 notrap aligned readonly can_move region3 v0+56
 ;; @0025                               v40 = iadd v36, v30
-;; @0025                               v52 = iadd v36, v42
-;; @0025                               call fn1(v0, v40, v52, v18)
+;;                                     v70 = iconst.i64 0
+;;                                     v71 = select_spectre_guard v35, v70, v40  ; v70 = 0
+;; @0025                               v54 = iadd v36, v44
+;;                                     v72 = select_spectre_guard v49, v70, v54  ; v70 = 0
+;;                                     v73 = select_spectre_guard v35, v70, v18  ; v70 = 0
+;;                                     v74 = select_spectre_guard v49, v70, v73  ; v70 = 0
+;; @0025                               call fn1(v0, v71, v72, v74)
 ;; @0029                               jump block1
 ;;
 ;;                                 block1:
-;; @0029                               store.i64 notrap aligned region2 v55, v5
+;; @0029                               store.i64 notrap aligned region2 v63, v5
 ;; @0029                               return
 ;; }
