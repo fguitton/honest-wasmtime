@@ -71,6 +71,12 @@ impl CompilerBuilder for Builder {
             bail!("Winch does not currently support guest-level debugging");
         }
 
+        // Winch performs no LICM. Record that in its own flags so code that
+        // consumes fuel carries `enable_licm=false`, as Cranelift's does.
+        if tunables.consume_fuel {
+            self.inner.set("enable_licm", "false")?;
+        }
+
         self.tunables = Some(tunables.clone());
         self.cranelift.set_tunables(tunables)?;
         Ok(())
