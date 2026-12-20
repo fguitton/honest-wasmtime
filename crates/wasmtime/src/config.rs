@@ -3273,7 +3273,11 @@ impl Config {
             ("true".into(), UserSpecified::No),
         );
 
-        if !tunables.signals_based_traps {
+        // Native code without signals-based traps keeps its Spectre guards:
+        // the bounds check stays an explicit trap and the guard only selects
+        // NULL on the mispredicted path past it. Pulley interprets its
+        // bytecode with its own checks and keeps the mitigations off.
+        if !tunables.signals_based_traps && self.compiler_target().is_pulley() {
             let mut ok = self
                 .compiler_config_mut()
                 .ensure_setting_unset_or_given("enable_table_access_spectre_mitigation", "false");
@@ -3283,14 +3287,10 @@ impl Config {
                     "false",
                 );
 
-            // Right now spectre-mitigated bounds checks will load from zero so
-            // if host-based signal handlers are disabled then that's a mismatch
-            // and doesn't work right now. Fixing this will require more thought
-            // of how to implement the bounds check in spectre-only mode.
             if !ok {
                 bail!(
                     "when signals-based traps are disabled then spectre \
-                     mitigations must also be disabled"
+                     mitigations must also be disabled on Pulley"
                 );
             }
         }
@@ -3481,12 +3481,11 @@ impl Config {
     /// * The index type of the linear memory (e.g. 32-bit or 64-bit)
     /// * The page size of the linear memory
     ///
-    /// When this option is disabled, the
+    /// When this option is disabled, native code keeps the
     /// `enable_heap_access_spectre_mitigation` and
-    /// `enable_table_access_spectre_mitigation` Cranelift settings must also be
-    /// disabled. This means that generated code must have spectre mitigations
-    /// disabled. This is because spectre mitigations rely on faults from
-    /// loading from the null address to implement bounds checks.
+    /// `enable_table_access_spectre_mitigation` guards: each bounds check is an
+    /// explicit trap and the guard selects a null address only on the
+    /// mispredicted path past it. On Pulley both settings must be disabled.
     ///
     /// This option defaults to `true`: signals-based trap handlers are enabled
     /// by default.

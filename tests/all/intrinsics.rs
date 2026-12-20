@@ -1056,6 +1056,24 @@ fn checked_native_loads_and_stores_with_spectre_mitigations() -> Result<()> {
 #[test]
 #[cfg_attr(miri, ignore)]
 fn checked_native_loads_and_stores_without_spectre_mitigations() -> Result<()> {
+    // Native code must carry heap Spectre guards: an engine compiling without
+    // them cannot load its own output. Only Pulley runs this configuration.
+    let mut config = Config::new();
+    unsafe {
+        config.cranelift_flag_set("enable_heap_access_spectre_mitigation", "false");
+    }
+    let engine = Engine::new(&config)?;
+    if !engine.is_pulley() {
+        let Err(e) = component::Component::new(&engine, "(component)") else {
+            bail!("native code without heap Spectre guards was loaded");
+        };
+        let message = format!("{e:?}");
+        assert!(
+            message.contains("enable_heap_access_spectre_mitigation"),
+            "{message}"
+        );
+        return Ok(());
+    }
     checked_native_loads_and_stores(false, false)?;
     checked_native_loads_and_stores(false, true)?;
     Ok(())

@@ -57,47 +57,51 @@
 ;; @0022                               brif v14, block2, block3
 ;;
 ;;                                 block2 cold:
-;; @0022                               v49 = iconst.i8 1
-;; <ss0, 34, 4294967295> @0022         call fn2(v0, v49)  ; v49 = 1
+;; @0022                               v56 = iconst.i8 1
+;; <ss0, 34, 4294967295> @0022         call fn2(v0, v56)  ; v56 = 1
 ;; <ss0, 34, 4294967295> @0022         call fn3(v0)
 ;; @0022                               trap user1
 ;;
 ;;                                 block3:
+;; @0022                               v23 = iconst.i64 0
 ;; @0022                               v19 = load.i64 notrap aligned readonly can_move region3 v10
 ;; @0022                               v20 = iadd v19, v9
 ;; @0022                               v21 = iconst.i64 8
 ;; @0022                               v22 = iadd v20, v21  ; v21 = 8
-;; @0022                               v23 = load.i64 region6 v22
-;; @0022                               brif v23, block4, block5
+;; @0022                               v24 = select_spectre_guard v14, v23, v22  ; v23 = 0
+;; @0022                               v25 = load.i64 region6 v24
+;; @0022                               brif v25, block4, block5
 ;;
 ;;                                 block4 cold:
-;; @0022                               v25 = iconst.i32 0
-;; @0022                               v43 = iconst.i64 8
-;; @0022                               v44 = iadd.i64 v9, v43  ; v43 = 8
-;; @0022                               v29 = iconst.i32 8
-;; @0022                               v24 = iconst.i64 0
-;; <ss0, 34, 4294967295> @0022         v30 = call fn4(v0, v25, v44, v29, v3, v24)  ; v25 = 0, v29 = 8, v24 = 0
+;; @0022                               v27 = iconst.i32 0
+;; @0022                               v47 = iconst.i64 8
+;; @0022                               v48 = iadd.i64 v9, v47  ; v47 = 8
+;; @0022                               v31 = iconst.i32 8
+;; @0022                               v49 = iconst.i64 0
+;; <ss0, 34, 4294967295> @0022         v32 = call fn4(v0, v27, v48, v31, v3, v49)  ; v27 = 0, v31 = 8, v49 = 0
 ;; @0022                               jump block5
 ;;
 ;;                                 block5:
-;; @0022                               v32 = load.i64 notrap aligned region4 v0+64
-;; @0022                               v45 = iconst.i64 16
-;; @0022                               v46 = isub v32, v45  ; v45 = 16
-;; @0022                               v35 = icmp.i64 ugt v9, v46
-;; @0022                               brif v35, block6, block7
+;; @0022                               v34 = load.i64 notrap aligned region4 v0+64
+;; @0022                               v50 = iconst.i64 16
+;; @0022                               v51 = isub v34, v50  ; v50 = 16
+;; @0022                               v37 = icmp.i64 ugt v9, v51
+;; @0022                               brif v37, block6, block7
 ;;
 ;;                                 block6 cold:
-;; @0022                               v38 = iconst.i8 1
-;; <ss0, 34, 4294967295> @0022         call fn2(v0, v38)  ; v38 = 1
+;; @0022                               v40 = iconst.i8 1
+;; <ss0, 34, 4294967295> @0022         call fn2(v0, v40)  ; v40 = 1
 ;; <ss0, 34, 4294967295> @0022         call fn3(v0)
 ;; @0022                               trap user1
 ;;
 ;;                                 block7:
-;; @0022                               v39 = load.i64 notrap aligned readonly can_move region3 v0+56
-;; @0022                               v40 = iadd v39, v9
-;; @0022                               v47 = iconst.i64 8
-;; @0022                               v48 = iadd v40, v47  ; v47 = 8
-;; @0022                               store.i64 little region7 v3, v48
+;; @0022                               v41 = load.i64 notrap aligned readonly can_move region3 v0+56
+;; @0022                               v42 = iadd v41, v9
+;; @0022                               v52 = iconst.i64 8
+;; @0022                               v53 = iadd v42, v52  ; v52 = 8
+;; @0022                               v54 = iconst.i64 0
+;; @0022                               v55 = select_spectre_guard v37, v54, v53  ; v54 = 0
+;; @0022                               store.i64 little region7 v3, v55
 ;; <ss0, 37, 4294967295> @0025         call fn1(v0)
 ;; @0025                               jump block1
 ;;

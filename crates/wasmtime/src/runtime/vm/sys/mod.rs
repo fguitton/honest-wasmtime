@@ -54,7 +54,7 @@ cfg_select! {
         mod miri;
         pub use miri::*;
     }
-    not(feature = "std") => {
+    any(not(feature = "std"), target_vendor = "teaclave") => {
         mod custom;
         pub use custom::*;
     }

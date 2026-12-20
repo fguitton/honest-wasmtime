@@ -36,7 +36,13 @@ use object::{
 use serde_derive::{Deserialize, Serialize};
 use wasmtime_environ::{FlagValue, ObjectKind, OperatorCostStrategy, Tunables, obj};
 
-const VERSION: u8 = 0;
+// Revision 4 binds the v52 RC builtin layout, distinct from v47, v48 and v51.
+// Keep the memory64 ABI bit distinct even when package-version checks are off.
+pub(crate) const VERSION: u8 = if cfg!(feature = "component-model-memory64-only") {
+    68
+} else {
+    4
+};
 
 /// Verifies that the serialized engine in `mmap` is compatible with the
 /// `engine` provided.
@@ -204,6 +210,9 @@ impl Metadata<'_> {
     fn check_compatible(mut self, engine: &Engine) -> Result<()> {
         self.check_triple(engine)?;
         self.check_shared_flags(engine)?;
+        // Teaclave may filter CPUID. The embedder must authenticate the AOT
+        // image and enforce its CPU baseline before unsafe deserialization.
+        #[cfg(not(target_vendor = "teaclave"))]
         self.check_isa_flags(engine)?;
         self.check_tunables(&engine.tunables())?;
         self.check_features(&engine.features())?;
@@ -222,6 +231,9 @@ impl Metadata<'_> {
             );
         }
 
+        // In SGX, the tool runs on linux-gnu but the enclave target is
+        // teaclave (custom).  Only architecture must match.
+        #[cfg(not(target_vendor = "teaclave"))]
         if module_target.operating_system != engine_target.operating_system {
             bail!(
                 "Module was compiled for operating system '{}'",
@@ -548,6 +560,28 @@ mod test {
     use tempfile::TempDir;
 
     #[test]
+    fn reject_incompatible_builtin_layout() -> Result<()> {
+        use object::ObjectSection as _;
+
+        let mut config = Config::new();
+        config.module_version(ModuleVersionStrategy::None)?;
+        let engine = Engine::new(&config)?;
+        let mut bytes = engine.precompile_module(b"(module (func))")?;
+        check_compatible(&engine, &bytes, ObjectKind::Module)?;
+        let file = ElfFile64::<Endianness>::parse(&bytes[..]).unwrap();
+        let section = file.section_by_name(obj::ELF_WASM_ENGINE).unwrap();
+        let (offset, _) = section.file_range().unwrap();
+        let offset = usize::try_from(offset).unwrap();
+        assert_eq!(bytes[offset], VERSION);
+        for incompatible in [0, 1, 2, 3, 64, 65, 66, 67, VERSION ^ 64] {
+            bytes[offset] = incompatible;
+            let err = check_compatible(&engine, &bytes, ObjectKind::Module).unwrap_err();
+            assert_eq!(err.to_string(), "mismatched version in engine section");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn test_architecture_mismatch() -> Result<()> {
         let engine = Engine::default();
         let mut metadata = Metadata::new(&engine)?;
@@ -621,6 +655,61 @@ mod test {
         }
 
         Ok(())
+    }
+
+    fn assert_shared_flag_refused(engine: &Engine, name: &'static str, value: bool) -> Result<()> {
+        let mut metadata = Metadata::new(engine)?;
+        metadata.shared_flags.push((name, FlagValue::Bool(value)))?;
+        let Err(e) = metadata.check_compatible(engine) else {
+            panic!("{name}={value} was accepted");
+        };
+        assert_contains(
+            &e,
+            "compilation settings of module incompatible with native host",
+        );
+        assert_contains(
+            &e,
+            &format!("setting {name:?} is configured to Bool({value}) which is not supported"),
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(not(miri))]
+    fn test_spectre_mitigations_required() -> Result<()> {
+        for signals_based_traps in [true, false] {
+            let mut config = Config::new();
+            config.signals_based_traps(signals_based_traps);
+            let engine = Engine::new(&config)?;
+            if engine.is_pulley() {
+                return Ok(());
+            }
+            Metadata::new(&engine)?.check_compatible(&engine)?;
+            for name in [
+                "enable_heap_access_spectre_mitigation",
+                "enable_table_access_spectre_mitigation",
+            ] {
+                assert_shared_flag_refused(&engine, name, false)?;
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(not(miri))]
+    fn test_licm_refused_with_fuel() -> Result<()> {
+        let engine = Engine::default();
+        let mut metadata = Metadata::new(&engine)?;
+        metadata
+            .shared_flags
+            .push(("enable_licm", FlagValue::Bool(true)))?;
+        metadata.check_compatible(&engine)?;
+
+        let mut config = Config::new();
+        config.consume_fuel(true);
+        let engine = Engine::new(&config)?;
+        Metadata::new(&engine)?.check_compatible(&engine)?;
+        assert_shared_flag_refused(&engine, "enable_licm", true)
     }
 
     #[test]

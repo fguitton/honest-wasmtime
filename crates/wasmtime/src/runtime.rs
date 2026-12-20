@@ -77,8 +77,8 @@ cfg_select! {
     miri => {
         // no extensions on miri
     }
-    not(feature = "std") => {
-        // no extensions on no-std
+    any(not(feature = "std"), target_vendor = "teaclave") => {
+        // No Unix extensions on custom platforms.
     }
     unix => {
         pub mod unix;

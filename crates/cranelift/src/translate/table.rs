@@ -69,8 +69,10 @@ impl TableData {
         let index_ty = pos.func.dfg.value_type(index);
         let addr_ty = env.pointer_type();
         let spectre_mitigations_enabled =
-            env.isa().flags().enable_table_access_spectre_mitigation()
-                && env.clif_memory_traps_enabled();
+            env.isa().flags().enable_table_access_spectre_mitigation();
+        // Without signals-based traps the bounds check stays an explicit trap,
+        // and the Spectre guard below only covers the mispredicted path.
+        let explicit_trap = !spectre_mitigations_enabled || !env.clif_memory_traps_enabled();
 
         // Start with the bounds check. Trap if `index + 1 > bound`.
         let bound = self.bound.bound(pos.cursor(), index_ty);
@@ -80,7 +82,7 @@ impl TableData {
             .ins()
             .icmp(IntCC::UnsignedGreaterThanOrEqual, index, bound);
 
-        if !spectre_mitigations_enabled {
+        if explicit_trap {
             env.trapnz(pos, oob, crate::TRAP_TABLE_OUT_OF_BOUNDS);
         }
 
@@ -113,12 +115,18 @@ impl TableData {
             .with_alias_region(Some(region));
         if spectre_mitigations_enabled {
             // Short-circuit the computed table element address to a null pointer
-            // when out-of-bounds. The consumer of this address will trap when
-            // trying to access it.
+            // when out-of-bounds. With signals-based traps the consumer of this
+            // address traps when accessing it; otherwise the explicit trap above
+            // has already fired and NULL is reached only speculatively.
             let zero = pos.ins().iconst(addr_ty, 0);
+            let trap_code = if explicit_trap {
+                None
+            } else {
+                Some(crate::TRAP_TABLE_OUT_OF_BOUNDS)
+            };
             (
                 pos.ins().select_spectre_guard(oob, zero, element_addr),
-                base_flags.with_trap_code(Some(crate::TRAP_TABLE_OUT_OF_BOUNDS)),
+                base_flags.with_trap_code(trap_code),
             )
         } else {
             (element_addr, base_flags.with_trap_code(None))

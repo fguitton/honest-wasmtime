@@ -1,3 +1,11 @@
+# Honest Wasmtime
+
+This fork carries the Teaclave SGX port, a memory64 component profile and
+compiler guards on Wasmtime 52.0.0-rc.1. Changes also affect host compilation and
+component handling. Start with the [fork guide](SGX_FORK.md) for source
+locations and review boundaries. The upstream introduction below describes
+Wasmtime generally. Its installation commands fetch upstream artifacts.
+
 <div align="center">
   <h1><code>wasmtime</code></h1>
 

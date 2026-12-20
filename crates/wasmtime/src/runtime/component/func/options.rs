@@ -195,16 +195,18 @@ impl<'a, T: 'static> LowerContext<'a, T> {
         let realloc = instance.runtime_realloc(realloc);
         let mut flags = instance.instance_flags(options.instance);
 
+        #[cfg(feature = "component-model-memory64-only")]
+        type Size = u64;
+        #[cfg(not(feature = "component-model-memory64-only"))]
+        type Size = u32;
         let params = (
-            u32::try_from(old)?,
-            u32::try_from(old_size)?,
-            old_align,
-            u32::try_from(new_size)?,
+            Size::try_from(old)?,
+            Size::try_from(old_size)?,
+            Size::from(old_align),
+            Size::try_from(new_size)?,
         );
 
-        // FIXME(#4311): needs memory64 treatment, where realloc's signature
-        // uses i64 pointers and sizes
-        type ReallocFunc = crate::TypedFunc<(u32, u32, u32, u32), u32>;
+        type ReallocFunc = crate::TypedFunc<(Size, Size, Size, Size), Size>;
 
         // Invoke the wasm malloc function using its raw and statically known
         // signature.
@@ -222,13 +224,11 @@ impl<'a, T: 'static> LowerContext<'a, T> {
                 UncaughtException::Trap,
             );
             flags.set_may_leave(prev_may_leave);
-            result?
+            usize::try_from(result?)?
         };
-
-        if result % old_align != 0 {
+        if result % (old_align as usize) != 0 {
             bail!("realloc return: result not aligned");
         }
-        let result = usize::try_from(result)?;
 
         if self
             .as_slice()

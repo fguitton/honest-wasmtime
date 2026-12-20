@@ -1,7 +1,7 @@
 use crate::prelude::*;
 
 cfg_select! {
-    all(feature = "profiling", target_os = "linux") => {
+    all(feature = "profiling", target_os = "linux", not(target_vendor = "teaclave")) => {
         mod jitdump;
         pub use jitdump::new as new_jitdump;
     }
@@ -17,7 +17,7 @@ cfg_select! {
 }
 
 cfg_select! {
-    all(unix, feature = "std") => {
+    all(unix, feature = "std", not(target_vendor = "teaclave")) => {
         mod perfmap;
         pub use perfmap::new as new_perfmap;
     }

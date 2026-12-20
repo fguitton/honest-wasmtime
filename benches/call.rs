@@ -11,6 +11,7 @@ criterion_main!(benches);
 criterion_group!(benches, measure_execution_time);
 
 fn measure_execution_time(c: &mut Criterion) {
+    metered_loop(c);
     host_to_wasm(c);
     wasm_to_host(c);
 
@@ -21,6 +22,46 @@ fn measure_execution_time(c: &mut Criterion) {
     component_async::measure_execution_time(c);
 
     indirect::measure_execution_time(c);
+}
+
+// Exercise generated guest code, keeping compilation and setup outside timing.
+fn metered_loop(c: &mut Criterion) {
+    let mut config = Config::new();
+    config
+        .signals_based_traps(false)
+        .consume_fuel(true)
+        .epoch_interruption(true)
+        .cranelift_opt_level(OptLevel::Speed);
+    let engine = Engine::new(&config).unwrap();
+    let module = Module::new(
+        &engine,
+        r#"(module
+            (func (export "sum") (param $n i64) (result i64)
+                (local $total i64)
+                (loop $again
+                    (local.set $total (i64.add (local.get $total) (local.get $n)))
+                    (br_if $again (i64.ne
+                        (local.tee $n (i64.sub (local.get $n) (i64.const 1)))
+                        (i64.const 0))))
+                (local.get $total)))"#,
+    )
+    .unwrap();
+    let mut store = Store::new(&engine, ());
+    store.set_epoch_deadline(1);
+    let instance = Instance::new(&mut store, &module, &[]).unwrap();
+    let sum = instance
+        .get_typed_func::<i64, i64>(&mut store, "sum")
+        .unwrap();
+    let mut run = || {
+        store.set_fuel(2_000_000).unwrap();
+        let result = sum.call(&mut store, 100_000).unwrap();
+        (result, 2_000_000 - store.get_fuel().unwrap())
+    };
+    let expected = run();
+    assert_eq!(expected.0, 5_000_050_000);
+    assert_eq!(expected.1, 1_100_002);
+    eprintln!("metered loop: {} fuel per call", expected.1);
+    c.bench_function("metered-loop", |b| b.iter(|| assert_eq!(run(), expected)));
 }
 
 #[derive(Copy, Clone)]

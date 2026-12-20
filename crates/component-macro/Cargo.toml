@@ -41,5 +41,6 @@ similar = { workspace = true }
 wit-parser = { workspace = true, features = ["decoding"] }
 
 [features]
+component-model-memory64-only = ["wasmtime-wit-bindgen/component-model-memory64-only"]
 async = ['wasmtime-wit-bindgen/async']
 component-model-async = ['async', 'wasmtime-wit-bindgen/component-model-async']

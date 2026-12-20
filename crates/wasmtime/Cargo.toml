@@ -82,13 +82,13 @@ ittapi = { workspace = true, optional = true }
 [target.'cfg(all(target_arch = "x86_64", target_os = "windows"))'.dependencies]
 ittapi = { workspace = true, optional = true }
 
-[target.'cfg(target_os = "linux")'.dependencies]
+[target.'cfg(all(target_os = "linux", not(target_vendor = "teaclave")))'.dependencies]
 memfd = { workspace = true, optional = true }
 
 [target.'cfg(target_vendor = "apple")'.dependencies]
 mach2 = { workspace = true, optional = true }
 
-[target.'cfg(unix)'.dependencies]
+[target.'cfg(all(unix, not(target_vendor = "teaclave")))'.dependencies]
 libc = { workspace = true, optional = true }
 rustix = { workspace = true, optional = true, features = ["mm", "param"] }
 
@@ -131,6 +131,7 @@ harness = false
 # done to cut down on binary size by disabling features that are not required
 # for a particular embedding.
 [features]
+component-model-memory64-only = ["component-model", "wasmtime-environ/component-model-memory64-only", "wasmtime-component-macro/component-model-memory64-only"]
 default = [
   'anyhow',
   'async',
@@ -398,6 +399,11 @@ custom-virtual-memory = []
 
 # Same as `custom-virtual-memory` above, but for custom signal-handling APIs.
 custom-native-signals = []
+
+# SGX enclave support — routes to sys::custom and skips unix sys module.
+# Teaclave provides memory via the C API. Wasm traps use explicit checks,
+# so this build needs neither a signal handler nor its global code registry.
+sgx = ["runtime", "custom-virtual-memory"]
 
 # Same as `custom-virtual-memory` above, but for custom sync primitive APIs.
 custom-sync-primitives = []

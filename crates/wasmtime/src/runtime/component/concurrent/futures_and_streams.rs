@@ -3460,10 +3460,10 @@ impl Instance {
         };
         let write_length_in_bytes = match flat_abi {
             Some(abi) => usize::try_from(abi.size)? * count,
-            None => usize::try_from(write_abi.size32)? * count,
+            None => usize::try_from(write_abi.host_size())? * count,
         };
         if write_payload_ty.is_some() {
-            if write_address % usize::try_from(write_abi.align32)? != 0 {
+            if write_address % usize::try_from(write_abi.host_align())? != 0 {
                 bail_bug!("write pointer not aligned");
             }
             if write_instance
@@ -3483,10 +3483,10 @@ impl Instance {
         };
         let read_length_in_bytes = match flat_abi {
             Some(abi) => usize::try_from(abi.size)? * count,
-            None => usize::try_from(read_abi.size32)? * count,
+            None => usize::try_from(read_abi.host_size())? * count,
         };
         if read_payload_ty.is_some() {
-            if read_address % usize::try_from(read_abi.align32)? != 0 {
+            if read_address % usize::try_from(read_abi.host_align())? != 0 {
                 bail_bug!("read pointer not aligned");
             }
             if read_instance
@@ -3603,7 +3603,7 @@ impl Instance {
                     lift.consume_fuel_array(count, size_of::<Val>())?;
 
                     let values = (0..count).map(|index| {
-                        let size = usize::try_from(write_abi.size32)?;
+                        let size = usize::try_from(write_abi.host_size())?;
                         Val::load(lift, *write_payload_ty, &bytes[(index * size)..][..size])
                     });
                     let values: Vec<_> = values.try_collect::<TryVec<_>, Error>()?.into();
@@ -3616,7 +3616,7 @@ impl Instance {
                     let mut ptr = read_address;
                     for value in values {
                         value.store(lower, *read_payload_ty, ptr)?;
-                        ptr += usize::try_from(read_abi.size32)?;
+                        ptr += usize::try_from(read_abi.host_size())?;
                     }
                 }
             }
@@ -3646,8 +3646,8 @@ impl Instance {
         };
         let abi = types.canonical_abi(&payload);
         // FIXME(#4311): needs memory64 handling
-        let size = usize::try_from(abi.size32)?;
-        let align = usize::try_from(abi.align32)?;
+        let size = usize::try_from(abi.host_size())?;
+        let align = usize::try_from(abi.host_align())?;
         if address % align != 0 {
             bail!("buffer pointer not aligned");
         }
@@ -3794,7 +3794,7 @@ impl Instance {
                 let types = instance.component().types();
                 // FIXME(#4311): needs memory64 handling
                 let item_size = match read_ty.payload(types) {
-                    Some(ty) => usize::try_from(types.canonical_abi(ty).size32)?,
+                    Some(ty) => usize::try_from(types.canonical_abi(ty).host_size())?,
                     None => 0,
                 };
                 let concurrent_state = store.0.concurrent_state_mut()?;
@@ -4035,7 +4035,7 @@ impl Instance {
                 let types = instance.component().types();
                 // FIXME(#4311): needs memory64 handling
                 let item_size = match write_ty.payload(types) {
-                    Some(ty) => usize::try_from(types.canonical_abi(ty).size32)?,
+                    Some(ty) => usize::try_from(types.canonical_abi(ty).host_size())?,
                     None => 0,
                 };
                 let concurrent_state = store.0.concurrent_state_mut()?;

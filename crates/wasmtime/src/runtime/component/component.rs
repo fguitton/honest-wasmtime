@@ -480,8 +480,18 @@ impl Component {
 
         let realloc_func_type = try_new::<Arc<_>>(FuncType::try_new(
             engine,
-            [ValType::I32, ValType::I32, ValType::I32, ValType::I32],
-            [ValType::I32],
+            (0..4).map(|_| {
+                if cfg!(feature = "component-model-memory64-only") {
+                    ValType::I64
+                } else {
+                    ValType::I32
+                }
+            }),
+            [if cfg!(feature = "component-model-memory64-only") {
+                ValType::I64
+            } else {
+                ValType::I32
+            }],
         )?)?;
 
         Ok(Component {
@@ -1067,8 +1077,8 @@ mod tests {
             r#"
                 (component
                     (core module
-                        (memory 1)
-                        (data (i32.const 100) "abcd")
+                        (memory i64 1)
+                        (data (i64.const 100) "abcd")
                     )
                 )
             "#,
@@ -1087,8 +1097,8 @@ mod tests {
         let wat = r#"
                 (component
                     (core module
-                        (memory 1)
-                        (data (i32.const 0) "1234")
+                        (memory i64 1)
+                        (data (i64.const 0) "1234")
                         (func (export "f") (param i32) (result i32)
                             local.get 0)))
             "#;

@@ -133,7 +133,7 @@ mod tests {
     const TEST_COMPONENT: &[u8] = b"
         (component
             (core module $m
-                (memory 1)
+                (memory i64 1)
                 (table 1 funcref)
             )
             (core instance (instantiate (module $m)))
