@@ -532,6 +532,10 @@ impl WastTest {
                 "misc_testsuite/mutable_externref_globals.wast",
                 "misc_testsuite/no-mixup-stack-maps.wast",
                 "misc_testsuite/no-panic.wast",
+                // Winch requires signals-based traps.
+                "misc_testsuite/stack-overflow-big-frame-recursion.wast",
+                "misc_testsuite/stack-overflow-big-frame-tiny-stack.wast",
+                "misc_testsuite/stack-overflow-many-results.wast",
                 "misc_testsuite/simple_ref_is_null.wast",
             ];
 

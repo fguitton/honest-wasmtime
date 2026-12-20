@@ -861,6 +861,7 @@ impl std::hash::Hash for HashedEngineCompileEnv<'_> {
         config.wmemcheck.hash(hasher);
 
         // Catch accidental bugs of reusing across crate versions.
+        crate::engine::ARTIFACT_VERSION.hash(hasher);
         config.module_version.hash(hasher);
     }
 }

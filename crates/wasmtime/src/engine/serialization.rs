@@ -36,12 +36,12 @@ use object::{
 use serde_derive::{Deserialize, Serialize};
 use wasmtime_environ::{FlagValue, ObjectKind, OperatorCostStrategy, Tunables, obj};
 
-// Closed EHDS memory64 ABI artifacts must never deserialize into a memory32 host,
-// even when the embedding disables package-version checks.
-const VERSION: u8 = if cfg!(feature = "component-model-memory64-only") {
-    64
+// Revision 1 adds the stack-overflow builtin, changing trampoline indices.
+// Keep the memory64 ABI bit distinct even when package-version checks are off.
+pub(crate) const VERSION: u8 = if cfg!(feature = "component-model-memory64-only") {
+    65
 } else {
-    0
+    1
 };
 
 /// Verifies that the serialized engine in `mmap` is compatible with the
@@ -527,6 +527,28 @@ mod test {
         hash::{Hash, Hasher},
     };
     use tempfile::TempDir;
+
+    #[test]
+    fn reject_incompatible_builtin_layout() -> Result<()> {
+        use object::ObjectSection as _;
+
+        let mut config = Config::new();
+        config.module_version(ModuleVersionStrategy::None)?;
+        let engine = Engine::new(&config)?;
+        let mut bytes = engine.precompile_module(b"(module (func))")?;
+        check_compatible(&engine, &bytes, ObjectKind::Module)?;
+        let file = ElfFile64::<Endianness>::parse(&bytes[..]).unwrap();
+        let section = file.section_by_name(obj::ELF_WASM_ENGINE).unwrap();
+        let (offset, _) = section.file_range().unwrap();
+        let offset = usize::try_from(offset).unwrap();
+        assert_eq!(bytes[offset], VERSION);
+        for incompatible in [0, 64, VERSION ^ 64] {
+            bytes[offset] = incompatible;
+            let err = check_compatible(&engine, &bytes, ObjectKind::Module).unwrap_err();
+            assert_eq!(err.to_string(), "mismatched version in engine section");
+        }
+        Ok(())
+    }
 
     #[test]
     fn test_architecture_mismatch() -> Result<()> {
