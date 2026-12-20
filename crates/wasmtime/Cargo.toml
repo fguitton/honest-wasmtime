@@ -384,9 +384,9 @@ custom-virtual-memory = []
 custom-native-signals = []
 
 # SGX enclave support — routes to sys::custom and skips unix sys module.
-# Enables custom-virtual-memory + custom-native-signals for the C API backend,
-# where sgx_platform.rs (in enclave-os-awasm) provides the extern "C" symbols.
-sgx = ["runtime", "custom-virtual-memory", "custom-native-signals"]
+# Teaclave provides memory via the C API. Wasm traps use explicit checks,
+# so this build needs neither a signal handler nor its global code registry.
+sgx = ["runtime", "custom-virtual-memory"]
 
 # Same as `custom-virtual-memory` above, but for custom sync primitive APIs.
 custom-sync-primitives = []

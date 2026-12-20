@@ -47,10 +47,14 @@ assume a full POSIX environment.
 A new `sgx` feature is added:
 
 ```toml
-sgx = ["runtime", "custom-virtual-memory", "custom-native-signals"]
+sgx = ["runtime", "custom-virtual-memory"]
 ```
 
-This enables the two `custom-*` features that activate the C API backend.
+The Teaclave target uses the custom memory API and explicit traps. The
+enclave build omits native signals and the process-wide code registry.
+Store-local metadata still supplies backtraces. Native builds with signal
+support retain the registry even when an individual engine uses explicit
+traps.
 
 Two platform-gated dependency blocks are updated to exclude Teaclave:
 
@@ -109,7 +113,6 @@ provides the `extern "C"` symbols that `sys::custom::capi` declares:
 | `wasmtime_munmap` | heap dealloc (pool pages are retained) |
 | `wasmtime_mmap_remap` | zero memory |
 | `wasmtime_page_size` | 4096 |
-| `wasmtime_init_traps` | `sgx_register_exception_handler` (VEH) |
 | `wasmtime_tls_get/set` | `AtomicPtr` (single-threaded per TCS) |
 | `wasmtime_memory_image_*` | disabled (no CoW / memfd in SGX) |
 
