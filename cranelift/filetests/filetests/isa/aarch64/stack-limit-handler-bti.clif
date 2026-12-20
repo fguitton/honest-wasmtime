@@ -41,7 +41,6 @@ block0(v0: i64):
 ;   ldr x16, [x16, #8]
 ;   add x16, x16, #32
 ;   subs xzr, sp, x16, UXTX ; b.hs $ok ; b TestCase(%overflow) ; $ok:
-;   bti c
 ;   paciaz
 ;   stp fp, lr, [sp, #-16]!
 ;   mov fp, sp
@@ -60,13 +59,12 @@ block0(v0: i64):
 ;   cmp sp, x16
 ;   b.hs #0x1c
 ;   b #0x18 ; reloc_external Call %overflow 0
-;   bti c
 ;   paciaz
 ;   stp x29, x30, [sp, #-0x10]!
 ;   mov x29, sp
-; block1: ; offset 0x2c
-;   ldr x0, #0x34
-;   b #0x3c
+; block1: ; offset 0x28
+;   ldr x0, #0x30
+;   b #0x38
 ;   udf #0 ; reloc_external Abs8 %foo 0
 ;   udf #0
 ;   blr x0
@@ -92,7 +90,6 @@ block0(v0: i64):
 ;   ldr x16, [x16, #8]
 ;   add x16, x16, #32
 ;   subs xzr, sp, x16, UXTX ; b.hs $ok ; b TestCase(%overflow) ; $ok:
-;   bti c
 ;   paciaz
 ;   stp fp, lr, [sp, #-16]!
 ;   mov fp, sp
@@ -111,13 +108,12 @@ block0(v0: i64):
 ;   cmp sp, x16
 ;   b.hs #0x1c
 ;   b #0x18 ; reloc_external Call %overflow 0
-;   bti c
 ;   paciaz
 ;   stp x29, x30, [sp, #-0x10]!
 ;   mov x29, sp
-; block1: ; offset 0x2c
-;   ldr x0, #0x34
-;   b #0x3c
+; block1: ; offset 0x28
+;   ldr x0, #0x30
+;   b #0x38
 ;   udf #0 ; reloc_external Abs8 %foo 0
 ;   udf #0
 ;   blr x0

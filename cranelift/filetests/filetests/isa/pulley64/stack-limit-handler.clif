@@ -136,8 +136,8 @@ block0(v0: i64):
 ; xload64le_o32 spilltmp0, spilltmp0, 8
 ; xadd64_u32 spilltmp0, spilltmp0, 192
 ; br_if_xult64 sp, spilltmp0, 0x3    // target = 0x18
-; push_frame_save 176,
-; pop_frame_restore 176,
+; push_frame_save 176, 
+; pop_frame_restore 176, 
 ; ret
 
 ;; A huge frame: the limit is checked once directly (to guard against
@@ -213,12 +213,12 @@ block0(v0: i64, v1: i64, v2: i64, v3: i64, v4: i64, v5: i64, v6: i64, v7: i64, v
 ; xload64le_o32 spilltmp0, spilltmp0, 8
 ; xadd64_u32 spilltmp0, spilltmp0, 32
 ; br_if_xult64 sp, spilltmp0, 0x3    // target = 0x18
-; push_frame_save 16,
+; push_frame_save 16, 
 ; xadd64 x5, x1, x10
 ; xmov x6, sp
 ; xstore64le_z x6, 0, x5
 ; xload64le_z x0, x6, 0
-; pop_frame_restore 16,
+; pop_frame_restore 16, 
 ; ret
 
 ;; Many return values: the implicit return-area pointer must not perturb the

@@ -4,6 +4,11 @@ The [workspace](Cargo.toml) declares version 47.0.1. Identify the code by the
 consumer’s Git revision and feature selection. The version alone cannot
 distinguish this fork from upstream or identify the included backports.
 
+Rebuild AOT images when adopting the stack-overflow handler. The builtin
+table changed. The engine section now uses revision 1 with bit 6 set for
+the memory64-only ABI. The loader checks this byte even if package version
+checks are disabled, and the compilation cache includes it in its key.
+
 | Scope | Inspect |
 | --- | --- |
 | Teaclave target selection | [Build configuration](crates/wasmtime/build.rs) and [VM system dispatch](crates/wasmtime/src/runtime/vm/sys/mod.rs) |
