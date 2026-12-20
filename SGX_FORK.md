@@ -1,26 +1,18 @@
-# Wasmtime SGX Fork — Rationale
+# Honest Wasmtime fork guide
 
-This document explains every change made in the Privasys wasmtime fork to
-support running wasmtime inside Intel SGX enclaves via the
-[Teaclave SGX SDK](https://github.com/apache/incubator-teaclave-sgx-sdk).
+The [workspace](Cargo.toml) declares version 47.0.1. Identify the code by the
+consumer’s Git revision and feature selection. The version alone cannot
+distinguish this fork from upstream or identify the included backports.
 
-The fork is maintained as a **single squashed commit rebased on top of the
-upstream release tag** — never merged. The `sgx` branch is therefore always
-exactly:
+| Scope | Inspect |
+| --- | --- |
+| Teaclave target selection | [Build configuration](crates/wasmtime/build.rs) and [VM system dispatch](crates/wasmtime/src/runtime/vm/sys/mod.rs) |
+| Host and enclave feature selection | [Wasmtime features](crates/wasmtime/Cargo.toml), especially `sgx` and `component-model-memory64-only` |
+| Component ABI | [Canonical options](crates/wasmtime/src/runtime/component/func/options.rs) and [typed lowering and lifting](crates/wasmtime/src/runtime/component/func/typed.rs) |
+| Regression examples | [Memory64 backports](crates/wasmtime/tests/memory64_backports.rs) and [hostcall fuel fixture](crates/wasmtime/tests/memory64_hostcall_fuel.wat) |
 
-```
-<upstream release tag>  ──►  feat(sgx): Teaclave/SGX enclave port
-```
-
-- **Upstream base:** `v47.0.1`
-- **Release tag:** `privasys-v0.2.0` (consumed by `enclave-os-mini` via
-  `tag = "privasys-v0.2.0"`)
-
-All changes are gated behind `#[cfg(target_vendor = "teaclave")]` so that
-non-SGX builds are completely unaffected. The port touches 10 files
-(8 in `crates/wasmtime`, plus this doc and a `README.md` note).
-
----
+The following notes explain the original SGX port. The snippets illustrate
+the target-specific decisions. Consult the linked source for current code.
 
 ## Background
 
@@ -248,49 +240,18 @@ if #[cfg(target_vendor = "teaclave")] {
 
 ---
 
-## Summary
+## Maintaining the fork
 
-| File | Group | Change | Reason |
-|------|-------|--------|--------|
-| `Cargo.toml` | 1 | `sgx` feature; exclude `memfd`/`rustix` | No `memfd_create` or syscalls in SGX |
-| `build.rs` | 1 | Exclude Teaclave from `supported_os` | Prevent `sys::unix` module selection |
-| `runtime.rs` | 1 | Skip `pub mod unix` for Teaclave | Unix extensions use unavailable APIs |
-| `sys/mod.rs` | 1 | Route Teaclave → `sys::custom` | Core change: use C API backend |
-| `serialization.rs` | 2 | Skip OS triple check | Compiler = linux-gnu, enclave = teaclave |
-| `serialization.rs` | 2 | Skip ISA flags check | SGX CPUID filtering hides real CPU features |
-| `profiling_agent.rs` | 2 | Disable perfmap | No filesystem in SGX |
-| `debug.rs` | 2 | `abort` → `panic` | No `std::process::abort` in SGX |
-| `store.rs` | 2 | `abort` → `panic` | No `std::process::abort` in SGX |
+Review the complete difference between the selected upstream base and the
+candidate. This branch includes multiple changes and merges. Replaying only
+the tip would omit earlier work.
 
-All changes are conditional on `target_vendor = "teaclave"`. Normal
-wasmtime builds are completely unaffected.
+Check the native compiler and target runtime separately. Inspect the selected
+Cargo features and target vendor, then verify the component ABI on both sides
+of the precompiled artifact boundary. Include the relevant upstream regression
+cases when reviewing a backport. A host result alone cannot verify the enclave
+branch.
 
----
-
-## Maintaining the fork — rebasing onto a new upstream release
-
-The fork is deliberately kept as **one commit on top of an upstream release
-tag**, never a merge. To move to a newer upstream wasmtime release:
-
-```bash
-git remote add upstream https://github.com/bytecodealliance/wasmtime.git
-git fetch upstream tag vXX.Y.Z --no-tags
-
-# Replay the single SGX commit onto the new release tag.
-git checkout -B sgx vXX.Y.Z
-git cherry-pick -x <previous sgx tip>     # resolve conflicts in the 8 gated files
-
-# Sign, then force-push the rebased branch.
-git commit --amend -S            # keep it GPG-signed
-git push --force-with-lease origin sgx
-
-# Cut the next Privasys release tag and push it.
-git tag -s privasys-vA.B.C -m "wasmtime fork rebased onto upstream vXX.Y.Z"
-git push origin privasys-vA.B.C
-```
-
-Then bump `enclave-os-mini` to the new tag (`tag = "privasys-vA.B.C"` in the
-three `wasmtime = { git = ... }` entries), regenerate the lockfiles, rebuild
-the enclave, and re-pin the enclave's MRENCLAVE. Because this doc and the
-`README.md` note are not compiled into any crate, editing them does not
-change the enclave MRENCLAVE.
+When adopting a revision, reconcile each consumer’s source pin, dependency
+locks and build evidence. Verify the actual image measurement before making
+a deployment claim.
