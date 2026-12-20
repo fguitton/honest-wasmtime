@@ -56,7 +56,7 @@ fn metered_loop(c: &mut Criterion) {
     };
     let expected = run();
     assert_eq!(expected.0, 5_000_050_000);
-    assert!(expected.1 > 0);
+    assert_eq!(expected.1, 1_100_002);
     eprintln!("metered loop: {} fuel per call", expected.1);
     c.bench_function("metered-loop", |b| b.iter(|| assert_eq!(run(), expected)));
 }
@@ -540,8 +540,7 @@ mod component {
     use wasmtime::component::{self, Component};
 
     pub fn measure_execution_time(c: &mut Criterion) {
-        metered_loop(c);
-    host_to_wasm(c);
+        host_to_wasm(c);
         wasm_to_host(c);
     }
 
