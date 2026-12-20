@@ -15,7 +15,7 @@
 )
 ;; wasm[0]::function[0]::callee:
 ;;       lg      %r1, 8(%r2)
-;;       lg      %r1, 0x10(%r1)
+;;       lg      %r1, 0x18(%r1)
 ;;       la      %r1, 0xa0(%r1)
 ;;       clgr    %r15, %r1
 ;;       jgle    0x20c
@@ -28,7 +28,7 @@
 ;;
 ;; wasm[0]::function[1]:
 ;;       lg      %r1, 8(%r2)
-;;       lg      %r1, 0x10(%r1)
+;;       lg      %r1, 0x18(%r1)
 ;;       la      %r1, 0xa0(%r1)
 ;;       clgr    %r15, %r1
 ;;       jgle    0x20c

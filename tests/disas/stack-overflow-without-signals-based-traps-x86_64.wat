@@ -23,7 +23,7 @@
 ;;
 ;; wasm[0]::function[1]:
 ;;       movq    8(%rdi), %r10
-;;       movq    0x10(%r10), %r10
+;;       movq    0x18(%r10), %r10
 ;;       addq    $0x30, %r10
 ;;       cmpq    %rsp, %r10
 ;;       ja      0x13b
@@ -53,10 +53,10 @@
 ;;       movq    %rbx, (%rsp)
 ;;       movq    %rbp, %rcx
 ;;       movq    8(%rsi), %rax
-;;       movq    %rcx, 0x28(%rax)
+;;       movq    %rcx, 0x30(%rax)
 ;;       movq    %rbp, %rcx
 ;;       movq    8(%rcx), %rcx
-;;       movq    %rcx, 0x30(%rax)
+;;       movq    %rcx, 0x38(%rax)
 ;;       movq    8(%rdi), %r8
 ;;       leaq    (%rsp), %rdx
 ;;       xorq    %rcx, %rcx
@@ -70,7 +70,7 @@
 ;;       popq    %rbp
 ;;       retq
 ;;   b8: movq    0x10(%rbx), %rax
-;;   bc: movq    0x140(%rax), %rax
+;;   bc: movq    0x148(%rax), %rax
 ;;   c3: movq    %rbx, %rdi
 ;;   c6: callq   *%rax
 ;;   c8: ud2
@@ -83,10 +83,10 @@
 ;;       movq    %rdx, %r8
 ;;       movq    %rbp, %rdx
 ;;       movq    8(%rsi), %rax
-;;       movq    %rdx, 0x28(%rax)
+;;       movq    %rdx, 0x30(%rax)
 ;;       movq    %rbp, %rdx
 ;;       movq    8(%rdx), %rdx
-;;       movq    %rdx, 0x30(%rax)
+;;       movq    %rdx, 0x38(%rax)
 ;;       leaq    (%rsp), %rdx
 ;;       movq    %r8, %rax
 ;;       movq    %rax, (%rsp)
@@ -104,7 +104,7 @@
 ;;       popq    %rbp
 ;;       retq
 ;;  129: movq    0x10(%rbx), %rax
-;;  12d: movq    0x140(%rax), %rax
+;;  12d: movq    0x148(%rax), %rax
 ;;  134: movq    %rbx, %rdi
 ;;  137: callq   *%rax
 ;;  139: ud2
@@ -117,13 +117,13 @@
 ;;       movq    %r13, 8(%rsp)
 ;;       movq    %rbp, %r10
 ;;       movq    8(%rdi), %r9
-;;       movq    %r10, 0x28(%r9)
+;;       movq    %r10, 0x30(%r9)
 ;;       movq    %rbp, %r10
 ;;       movq    8(%r10), %r11
-;;       movq    %r11, 0x30(%r9)
+;;       movq    %r11, 0x38(%r9)
 ;;       movq    0x10(%rdi), %r12
 ;;       movq    %rdi, %r13
-;;       movq    0x148(%r12), %r11
+;;       movq    0x150(%r12), %r11
 ;;       callq   *%r11
 ;;       testb   %al, %al
 ;;       je      0x18e
@@ -133,7 +133,7 @@
 ;;       movq    %rbp, %rsp
 ;;       popq    %rbp
 ;;       retq
-;;  18e: movq    0x140(%r12), %rax
+;;  18e: movq    0x148(%r12), %rax
 ;;  196: movq    %r13, %rdi
 ;;  199: callq   *%rax
 ;;  19b: ud2

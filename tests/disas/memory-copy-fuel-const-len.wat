@@ -37,7 +37,7 @@
 ;; @0023                               v9 = icmp sge v7, v8  ; v8 = 0
 ;; @0023                               brif v9, block2, block3(v7)
 ;;
-;;                                 block2:
+;;                                 block2 cold:
 ;;                                     v66 = iadd.i64 v5, v6  ; v6 = 1
 ;; @0023                               store notrap aligned region2 v66, v4
 ;; @0023                               v11 = call fn0(v0)
@@ -96,7 +96,7 @@
 ;; @0030                               v8 = icmp sge v6, v7  ; v7 = 0
 ;; @0030                               brif v8, block2, block3(v6)
 ;;
-;;                                 block2:
+;;                                 block2 cold:
 ;;                                     v47 = iadd.i64 v4, v5  ; v5 = 1
 ;; @0030                               store notrap aligned region2 v47, v3
 ;; @0030                               v10 = call fn0(v0)
@@ -150,7 +150,7 @@
 ;; @003d                               v8 = icmp sge v6, v7  ; v7 = 0
 ;; @003d                               brif v8, block2, block3(v6)
 ;;
-;;                                 block2:
+;;                                 block2 cold:
 ;;                                     v54 = iadd.i64 v4, v5  ; v5 = 1
 ;; @003d                               store notrap aligned region2 v54, v3
 ;; @003d                               v10 = call fn0(v0)
@@ -164,7 +164,7 @@
 ;;                                     v56 = icmp sge v18, v55  ; v55 = 0
 ;; @0045                               brif v56, block4, block5(v18)
 ;;
-;;                                 block4:
+;;                                 block4 cold:
 ;;                                     v57 = iadd.i64 v16, v17  ; v17 = 4100
 ;; @0045                               store notrap aligned region2 v57, v3
 ;; @0045                               v22 = call fn0(v0)
