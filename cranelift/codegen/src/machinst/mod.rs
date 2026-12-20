@@ -52,12 +52,12 @@ use crate::ir::{
 use crate::isa::FunctionAlignment;
 use crate::result::CodegenResult;
 use crate::settings;
-use crate::settings::Flags;
 use crate::value_label::ValueLabelsRanges;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
 use core::fmt::Debug;
+use core::marker::PhantomData;
 use core::num::NonZeroU8;
 use cranelift_control::ControlPlane;
 use cranelift_entity::PrimaryMap;
@@ -79,6 +79,10 @@ const BIT_LITTLE_ENDIAN: u16 = 1 << 2;
 
 /// Load multi-byte values from memory in a big-endian format.
 const BIT_BIG_ENDIAN: u16 = 1 << 3;
+
+/// A volatile access: it happens exactly as written (once, with its own width,
+/// in order with other volatile accesses), even when its result is unused.
+const BIT_VOLATILE: u16 = 1 << 4;
 
 /// Trap code, if any, for this memory operation.
 const MASK_TRAP_CODE: u16 = ((1 << TRAP_CODE_BITS) - 1) << TRAP_CODE_OFFSET;
@@ -102,7 +106,8 @@ pub struct MachMemFlags {
     // - Bit 1: readonly
     // - Bit 2: little-endian
     // - Bit 3: big-endian
-    // - Bits 4..6: unused
+    // - Bit 4: volatile
+    // - Bits 5..6: unused
     // - Bits 7..14: trap code
     // - Bit 15: can_move
     bits: u16,
@@ -116,15 +121,19 @@ impl MachMemFlags {
 
     /// Create a set of flags representing an access from a "trusted" address.
     pub const fn trusted() -> Self {
-        Self::new().with_notrap().with_aligned()
+        Self::new().with_notrap().with_aligned(true)
     }
 
     const fn read_bit(self, bit: u16) -> bool {
         self.bits & bit != 0
     }
 
-    const fn with_bit(mut self, bit: u16) -> Self {
-        self.bits |= bit;
+    const fn with_bit(mut self, bit: u16, enabled: bool) -> Self {
+        if enabled {
+            self.bits |= bit;
+        } else {
+            self.bits &= !bit;
+        }
         self
     }
 
@@ -153,8 +162,8 @@ impl MachMemFlags {
     /// Set endianness of the memory access, returning new flags.
     pub const fn with_endianness(self, endianness: Endianness) -> Self {
         let res = match endianness {
-            Endianness::Little => self.with_bit(BIT_LITTLE_ENDIAN),
-            Endianness::Big => self.with_bit(BIT_BIG_ENDIAN),
+            Endianness::Little => self.with_bit(BIT_LITTLE_ENDIAN, true),
+            Endianness::Big => self.with_bit(BIT_BIG_ENDIAN, true),
         };
         assert!(!(res.read_bit(BIT_LITTLE_ENDIAN) && res.read_bit(BIT_BIG_ENDIAN)));
         res
@@ -175,9 +184,9 @@ impl MachMemFlags {
         self.read_bit(BIT_CAN_MOVE)
     }
 
-    /// Set the `can_move` flag, returning new flags.
-    pub const fn with_can_move(self) -> Self {
-        self.with_bit(BIT_CAN_MOVE)
+    /// Set or clear the `can_move` flag, returning new flags.
+    pub const fn with_can_move(self, enabled: bool) -> Self {
+        self.with_bit(BIT_CAN_MOVE, enabled)
     }
 
     /// Test if the `aligned` flag is set.
@@ -185,9 +194,9 @@ impl MachMemFlags {
         self.read_bit(BIT_ALIGNED)
     }
 
-    /// Set the `aligned` flag, returning new flags.
-    pub const fn with_aligned(self) -> Self {
-        self.with_bit(BIT_ALIGNED)
+    /// Set or clear the `aligned` flag, returning new flags.
+    pub const fn with_aligned(self, enabled: bool) -> Self {
+        self.with_bit(BIT_ALIGNED, enabled)
     }
 
     /// Test if the `readonly` flag is set.
@@ -195,9 +204,19 @@ impl MachMemFlags {
         self.read_bit(BIT_READONLY)
     }
 
-    /// Set the `readonly` flag, returning new flags.
-    pub const fn with_readonly(self) -> Self {
-        self.with_bit(BIT_READONLY)
+    /// Set or clear the `readonly` flag, returning new flags.
+    pub const fn with_readonly(self, enabled: bool) -> Self {
+        self.with_bit(BIT_READONLY, enabled)
+    }
+
+    /// Test if the `volatile` flag is set.
+    pub const fn volatile(self) -> bool {
+        self.read_bit(BIT_VOLATILE)
+    }
+
+    /// Set or clear the `volatile` flag, returning new flags.
+    pub const fn with_volatile(self, enabled: bool) -> Self {
+        self.with_bit(BIT_VOLATILE, enabled)
     }
 
     /// Get the trap code to report if this memory access traps.
@@ -237,6 +256,9 @@ impl fmt::Display for MachMemFlags {
         if self.can_move() {
             write!(f, " can_move")?;
         }
+        if self.volatile() {
+            write!(f, " volatile")?;
+        }
         if self.read_bit(BIT_BIG_ENDIAN) {
             write!(f, " big")?;
         }
@@ -262,6 +284,8 @@ pub mod abi;
 pub use abi::*;
 pub mod buffer;
 pub use buffer::*;
+pub mod buffers;
+pub use buffers::*;
 pub mod helpers;
 pub use helpers::*;
 pub mod valueregs;
@@ -325,7 +349,7 @@ pub trait MachInst: Clone + Debug {
     /// target, an I64 may be stored in two registers, each of which holds an
     /// I32. The actually-stored types are used only to inform the backend when
     /// generating spills and reloads for individual registers.
-    fn rc_for_type(ty: Type) -> CodegenResult<(&'static [RegClass], &'static [Type])>;
+    fn rc_for_type(ty: &Type) -> CodegenResult<(&[RegClass], &[Type])>;
 
     /// Get an appropriate type that can fully hold a value in a given
     /// register class. This may not be the only type that maps to
@@ -384,10 +408,6 @@ pub trait MachInst: Clone + Debug {
     /// label-use kinds always have wide enough range that islands are
     /// never required may leave this at zero.
     fn worst_case_island_growth() -> CodeOffset;
-
-    /// What is the register class used for reference types (GC-observable pointers)? Can
-    /// be dependent on compilation flags.
-    fn ref_type_regclass(_flags: &Flags) -> RegClass;
 
     /// Is this a safepoint?
     fn is_safepoint(&self) -> bool;
@@ -547,7 +567,7 @@ pub trait MachInstEmit: MachInst {
     type Info;
 
     /// Emit the instruction.
-    fn emit(&self, code: &mut MachBuffer<Self>, info: &Self::Info, state: &mut Self::State);
+    fn emit(&self, code: &mut MachBuffers<Self>, info: &Self::Info, state: &mut Self::State);
 
     /// Pretty-print the instruction.
     fn pretty_print_inst(&self, state: &mut Self::State) -> String;
@@ -559,9 +579,12 @@ pub trait MachInstEmitState<I: VCodeInst>: Default + Clone + Debug {
     /// Create a new emission state given the ABI object.
     fn new(abi: &Callee<I::ABIMachineSpec>, ctrl_plane: ControlPlane) -> Self;
 
-    /// Update the emission state before emitting an instruction that is a
-    /// safepoint.
-    fn pre_safepoint(&mut self, user_stack_map: Option<ir::UserStackMap>);
+    /// The helper that tracks user stack maps for safepoint instructions.
+    ///
+    /// The emission loop uses this to provide each safepoint instruction's
+    /// stack map before emitting it and to check afterwards that it was
+    /// consumed.
+    fn stack_map_emitter(&mut self) -> &mut StackMapEmitter<I>;
 
     /// The emission state holds ownership of a control plane, so it doesn't
     /// have to be passed around explicitly too much. `ctrl_plane_mut` may
@@ -579,15 +602,144 @@ pub trait MachInstEmitState<I: VCodeInst>: Default + Clone + Debug {
 
     /// The [`FrameLayout`] for the function currently being compiled.
     fn frame_layout(&self) -> &FrameLayout;
+
+    /// The slot holding the offset at which post-call debug tags for
+    /// the call instruction currently being emitted should be placed.
+    ///
+    /// This is the call's return address, which may precede the end
+    /// of the emitted instruction: e.g., a call may be followed by
+    /// stack-pointer adjustments, loads of stack-carried return
+    /// values, or (for a `try_call`) a jump to the continuation
+    /// block.
+    fn post_call_debug_tag_offset_mut(&mut self) -> &mut Option<CodeOffset>;
+}
+
+/// Tracks the user stack maps of safepoint instructions as they are emitted.
+///
+/// Each backend's emit state holds one of these. The VCode emission loop
+/// provides each safepoint instruction's stack map (if any) via
+/// [`StackMapEmitter::pre_safepoint`], the backend's emission code for that
+/// instruction then [takes](StackMapEmitter::take) it and
+/// [records](StackMapEmitter::push) it at the appropriate code offset, and
+/// finally the emission loop checks that it was
+/// [consumed](StackMapEmitter::assert_consumed).
+///
+/// Stack maps are keyed by code offset, so no two may be recorded at the same
+/// offset. This helper remembers where the last stack map was recorded and
+/// inserts padding when a new safepoint would otherwise collide with it (e.g.,
+/// a potentially-faulting load placed directly at the return address of a
+/// preceding call).
+pub struct StackMapEmitter<I: VCodeInst> {
+    /// The user stack map for the upcoming safepoint instruction, as provided
+    /// to `pre_safepoint()`.
+    pending: Option<ir::UserStackMap>,
+
+    /// The code offset at which the most recent user stack map was recorded,
+    /// if any.
+    last_offset: Option<CodeOffset>,
+
+    _phantom: PhantomData<fn() -> I>,
+}
+
+impl<I: VCodeInst> Default for StackMapEmitter<I> {
+    fn default() -> Self {
+        Self {
+            pending: None,
+            last_offset: None,
+            _phantom: PhantomData,
+        }
+    }
+}
+
+impl<I: VCodeInst> Clone for StackMapEmitter<I> {
+    fn clone(&self) -> Self {
+        Self {
+            pending: self.pending.clone(),
+            last_offset: self.last_offset,
+            _phantom: PhantomData,
+        }
+    }
+}
+
+impl<I: VCodeInst> fmt::Debug for StackMapEmitter<I> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StackMapEmitter")
+            .field("pending", &self.pending)
+            .field("last_offset", &self.last_offset)
+            .finish()
+    }
+}
+
+impl<I: VCodeInst> StackMapEmitter<I> {
+    /// Set the user stack map for the upcoming safepoint instruction.
+    ///
+    /// Called by the emission loop before emitting every safepoint
+    /// instruction.
+    pub fn pre_safepoint(&mut self, stack_map: Option<ir::UserStackMap>) {
+        self.pending = stack_map;
+    }
+
+    /// Take the user stack map for the safepoint instruction being emitted,
+    /// if any.
+    ///
+    /// If a stack map was already recorded at the current offset (e.g., at
+    /// the return address of an immediately-preceding call), a NOP is emitted
+    /// so that this safepoint's stack map lands at a distinct offset.
+    ///
+    /// For a safepoint whose stack map is recorded at the start of the
+    /// instruction (e.g., a potentially-faulting load), call this before
+    /// emitting any of the instruction's code. For a call, whose stack map is
+    /// recorded at the return address, call this after emitting the call
+    /// instruction itself, so that no padding is ever inserted.
+    pub fn take(&mut self, sink: &mut MachBuffer<I>) -> Option<ir::UserStackMap> {
+        let stack_map = self.pending.take()?;
+        if self.last_offset == Some(sink.cur_offset()) {
+            sink.put_data(&I::gen_nop_units()[0]);
+        }
+        Some(stack_map)
+    }
+
+    /// Discard the user stack map for the safepoint instruction being
+    /// emitted, if any, for safepoints that do not record one.
+    pub fn discard(&mut self) {
+        self.pending = None;
+    }
+
+    /// Record `stack_map` at code offset `offset` in `sink`.
+    pub fn push(
+        &mut self,
+        sink: &mut MachBuffer<I>,
+        frame_layout: &FrameLayout,
+        offset: CodeOffset,
+        stack_map: ir::UserStackMap,
+    ) {
+        sink.push_user_stack_map(frame_layout, offset, stack_map);
+        self.last_offset = Some(offset);
+    }
+
+    /// Assert (in debug builds) that the stack map provided to
+    /// `pre_safepoint()`, if any, has been consumed.
+    ///
+    /// Called by the emission loop after emitting every safepoint
+    /// instruction.
+    pub fn assert_consumed(&self) {
+        debug_assert!(
+            self.pending.is_none(),
+            "safepoint instruction did not consume its user stack map"
+        );
+    }
 }
 
 /// The result of a `MachBackend::compile_function()` call. Contains machine
 /// code (as bytes) and a disassembly, if requested.
 #[derive(PartialEq, Debug, Clone)]
 #[cfg_attr(feature = "enable-serde", derive(Serialize, Deserialize))]
-pub struct CompiledCodeBase<T: CompilePhase> {
+pub struct CompiledCode {
     /// Machine code.
-    pub buffer: MachBufferFinalized<T>,
+    pub buffer: MachBufferFinalized,
+    /// The constants of the function, if the `separate_constant_pool` setting is
+    /// on and the function has any.
+    pub constants: Option<MachConstantsFinalized>,
     /// Disassembly, if requested.
     pub vcode: Option<String>,
     /// Debug info: value labels to registers/stackslots at code offsets.
@@ -606,20 +758,22 @@ pub struct CompiledCodeBase<T: CompilePhase> {
     pub bb_edges: Vec<(CodeOffset, CodeOffset)>,
 }
 
+/// Result of compiling a `FunctionStencil`, before applying `FunctionParameters` onto it.
+///
+/// Only used internally, in a transient manner, for the incremental compilation cache.
+#[derive(PartialEq, Debug, Clone)]
+#[cfg_attr(feature = "enable-serde", derive(Serialize, Deserialize))]
+pub struct CompiledCodeStencil(pub(crate) CompiledCode);
+
 impl CompiledCodeStencil {
     /// Apply function parameters to finalize a stencil into its final form.
-    pub fn apply_params(self, params: &FunctionParameters) -> CompiledCode {
-        CompiledCode {
-            buffer: self.buffer.apply_base_srcloc(params.base_srcloc()),
-            vcode: self.vcode,
-            value_labels_ranges: self.value_labels_ranges,
-            bb_starts: self.bb_starts,
-            bb_edges: self.bb_edges,
-        }
+    pub fn apply_params(mut self, params: &FunctionParameters) -> CompiledCode {
+        self.0.buffer.apply_base_srcloc(params.base_srcloc());
+        self.0
     }
 }
 
-impl<T: CompilePhase> CompiledCodeBase<T> {
+impl CompiledCode {
     /// Get a `CodeInfo` describing section sizes from this compilation result.
     pub fn code_info(&self) -> CodeInfo {
         CodeInfo {
@@ -644,6 +798,7 @@ impl<T: CompilePhase> CompiledCodeBase<T> {
         let mut buf = String::new();
 
         let relocs = self.buffer.relocs();
+        let constant_refs = self.constants.as_ref().map_or(&[][..], |c| &c.refs[..]);
         let traps = self.buffer.traps();
         let mut patchables = self.buffer.patchable_call_sites().peekable();
 
@@ -691,6 +846,14 @@ impl<T: CompilePhase> CompiledCodeBase<T> {
                     )?;
                 }
 
+                for r in constant_refs.iter().filter(|r| contains(r.offset as u64)) {
+                    write!(
+                        buf,
+                        " ; reloc_constant {} constant{} {}",
+                        r.kind, r.constant, r.addend,
+                    )?;
+                }
+
                 if let Some(trap) = traps.iter().find(|trap| contains(trap.offset as u64)) {
                     write!(buf, " ; trap: {}", trap.code)?;
                 }
@@ -708,6 +871,74 @@ impl<T: CompilePhase> CompiledCodeBase<T> {
 
                 writeln!(buf)?;
             }
+
+            // `disasm_all` stops at the first instruction it cannot decode and
+            // reports success rather than an error, so without this the rest of
+            // the block would silently vanish from the listing. That matters
+            // most for `precise-output` filetests, whose expectations would
+            // then assert nothing at all about those bytes. Print them as
+            // `.byte` directives instead, the same form capstone itself
+            // produces for undecodable s390x instructions.
+            let decoded: usize = insns.iter().map(|i| i.bytes().len()).sum();
+            for (chunk_idx, chunk) in buffer[decoded..].chunks(8).enumerate() {
+                let addr = start as u64 + decoded as u64 + (chunk_idx * 8) as u64;
+                let chunk_end = addr + chunk.len() as u64;
+                let contains = |off| addr <= off && off < chunk_end;
+
+                write!(buf, "  .byte ")?;
+                for (i, byte) in chunk.iter().enumerate() {
+                    if i > 0 {
+                        write!(buf, ", ")?;
+                    }
+                    write!(buf, "{byte:#04x}")?;
+                }
+
+                for reloc in relocs.iter().filter(|reloc| contains(reloc.offset as u64)) {
+                    write!(
+                        buf,
+                        " ; reloc_external {} {} {}",
+                        reloc.kind,
+                        reloc.target.display(params),
+                        reloc.addend,
+                    )?;
+                }
+
+                for r in constant_refs.iter().filter(|r| contains(r.offset as u64)) {
+                    write!(
+                        buf,
+                        " ; reloc_constant {} constant{} {}",
+                        r.kind, r.constant, r.addend,
+                    )?;
+                }
+
+                if let Some(trap) = traps.iter().find(|trap| contains(trap.offset as u64)) {
+                    write!(buf, " ; trap: {}", trap.code)?;
+                }
+
+                writeln!(buf)?;
+            }
+        }
+
+        // Print the separate constants, each under its own label.
+        if let Some(constants) = &self.constants {
+            let data = constants.buffer.data();
+            let ends = constants.offsets[1..]
+                .iter()
+                .copied()
+                .chain([data.len() as u32]);
+            for (n, (&start, end)) in constants.offsets.iter().zip(ends).enumerate() {
+                writeln!(buf, "constant{n}: ; offset 0x{start:x}")?;
+                for chunk in data[start as usize..end as usize].chunks(8) {
+                    write!(buf, "  .byte ")?;
+                    for (i, byte) in chunk.iter().enumerate() {
+                        if i > 0 {
+                            write!(buf, ", ")?;
+                        }
+                        write!(buf, "{byte:#04x}")?;
+                    }
+                    writeln!(buf)?;
+                }
+            }
         }
 
         return Ok(buf);
@@ -716,18 +947,7 @@ impl<T: CompilePhase> CompiledCodeBase<T> {
             anyhow::format_err!("{err}")
         }
     }
-}
 
-/// Result of compiling a `FunctionStencil`, before applying `FunctionParameters` onto it.
-///
-/// Only used internally, in a transient manner, for the incremental compilation cache.
-pub type CompiledCodeStencil = CompiledCodeBase<Stencil>;
-
-/// `CompiledCode` in its final form (i.e. after `FunctionParameters` have been applied), ready for
-/// consumption.
-pub type CompiledCode = CompiledCodeBase<Final>;
-
-impl CompiledCode {
     /// If available, return information about the code layout in the
     /// final machine code: the offsets (in bytes) of each basic-block
     /// start, and all basic-block edges.

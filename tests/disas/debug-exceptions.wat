@@ -15,11 +15,11 @@
     (drop)))
 ;; wasm[0]::function[1]:
 ;;       ldur    x16, [x2, #8]
-;;       ldur    x16, [x16, #0x18]
+;;       ldur    x16, [x16, #0x10]
 ;;       add     x16, x16, #0xd0
 ;;       cmp     sp, x16
 ;;       b.hs    #0x18
-;;       b       #0x4d0
+;;       b       #0x4b8
 ;;   18: stp     x29, x30, [sp, #-0x10]!
 ;;       mov     x29, sp
 ;;       stp     x27, x28, [sp, #-0x10]!
@@ -37,82 +37,78 @@
 ;;       stur    x2, [sp, #0x10]
 ;;       nop
 ;;       ├─╼ debug frame state (after previous inst): func key DefinedWasmFunction(StaticModuleIndex(0), DefinedFuncIndex(0)), wasm PC 0x35, slot at FP-0xb0, locals , stack 
-;;       ╰─╼ breakpoint patch: wasm PC 0x35, patch bytes [92, 1, 0, 148]
+;;       ╰─╼ breakpoint patch: wasm PC 0x35, patch bytes [86, 1, 0, 148]
 ;;       ldur    x0, [sp, #0x10]
 ;;       nop
 ;;       ├─╼ debug frame state (after previous inst): func key DefinedWasmFunction(StaticModuleIndex(0), DefinedFuncIndex(0)), wasm PC 0x37, slot at FP-0xb0, locals , stack 
-;;       ╰─╼ breakpoint patch: wasm PC 0x37, patch bytes [90, 1, 0, 148]
+;;       ╰─╼ breakpoint patch: wasm PC 0x37, patch bytes [84, 1, 0, 148]
 ;;       ldur    x0, [sp, #0x10]
 ;;       nop
 ;;       ├─╼ debug frame state (after previous inst): func key DefinedWasmFunction(StaticModuleIndex(0), DefinedFuncIndex(0)), wasm PC 0x3d, slot at FP-0xb0, locals , stack 
-;;       ╰─╼ breakpoint patch: wasm PC 0x3d, patch bytes [88, 1, 0, 148]
+;;       ╰─╼ breakpoint patch: wasm PC 0x3d, patch bytes [82, 1, 0, 148]
 ;;       mov     w1, #0x2a
 ;;       stur    w1, [sp, #8]
 ;;       nop
 ;;       ├─╼ debug frame state (after previous inst): func key DefinedWasmFunction(StaticModuleIndex(0), DefinedFuncIndex(0)), wasm PC 0x3f, slot at FP-0xb0, locals , stack I32 @ slot+0x8
-;;       ╰─╼ breakpoint patch: wasm PC 0x3f, patch bytes [85, 1, 0, 148]
+;;       ╰─╼ breakpoint patch: wasm PC 0x3f, patch bytes [79, 1, 0, 148]
 ;;       nop
 ;;       ├─╼ debug frame state (after previous inst): func key DefinedWasmFunction(StaticModuleIndex(0), DefinedFuncIndex(0)), wasm PC 0x40, slot at FP-0xb0, locals , stack 
-;;       ╰─╼ breakpoint patch: wasm PC 0x40, patch bytes [84, 1, 0, 148]
+;;       ╰─╼ breakpoint patch: wasm PC 0x40, patch bytes [78, 1, 0, 148]
 ;;       stur    w1, [sp, #8]
 ;;       nop
 ;;       ├─╼ debug frame state (after previous inst): func key DefinedWasmFunction(StaticModuleIndex(0), DefinedFuncIndex(0)), wasm PC 0x42, slot at FP-0xb0, locals , stack I32 @ slot+0x8
-;;       ╰─╼ breakpoint patch: wasm PC 0x42, patch bytes [82, 1, 0, 148]
+;;       ╰─╼ breakpoint patch: wasm PC 0x42, patch bytes [76, 1, 0, 148]
 ;;       ldur    x2, [sp, #0x10]
-;;       bl      #0x52c
+;;       bl      #0x514
+;;       ╰─╼ debug frame state (after previous inst): func key DefinedWasmFunction(StaticModuleIndex(0), DefinedFuncIndex(0)), wasm PC 0x42, slot at FP-0xb0, locals , stack I32 @ slot+0x8
 ;;   88: ldur    x0, [sp, #0x10]
-;;       mov     x19, x2
 ;;       ldr     x0, [x0, #0x20]
 ;;       ldr     w3, [x0]
 ;;       mov     w1, w3
 ;;       add     x1, x1, #0x20
-;;       ldr     w2, [x0, #4]
-;;       cmp     x1, x2
-;;       b.hi    #0x1b4
-;;   ac: add     w4, w3, #0x20
-;;       str     w4, [x0]
-;;       mov     w5, #2
-;;       movk    w5, #0x400, lsl #16
+;;       ldr     w4, [x0, #4]
+;;       cmp     x1, x4
+;;       b.hi    #0x19c
+;;   a8: add     w1, w3, #0x20
+;;       str     w1, [x0]
+;;       mov     w1, #2
+;;       movk    w1, #0x400, lsl #16
 ;;       ldur    x0, [sp, #0x10]
 ;;       ldr     x4, [x0, #8]
-;;       ldr     x4, [x4, #0x20]
+;;       ldr     x4, [x4, #0x18]
 ;;       add     x0, x4, w3, uxtw
-;;       str     w5, [x4, w3, uxtw]
+;;       str     w1, [x4, w3, uxtw]
 ;;       ldur    x1, [sp, #0x10]
-;;       ldr     x5, [x1, #0x28]
-;;       ldr     w5, [x5, #8]
-;;       add     x6, x4, #4
-;;       str     w5, [x6, w3, uxtw]
-;;       mov     x6, #0x20
-;;       add     x7, x4, #8
-;;       str     w6, [x7, w3, uxtw]
-;;       mov     w8, #0x2a
-;;       str     w8, [x0, #0x18]
-;;       mov     x2, x19
+;;       ldr     x4, [x1, #0x28]
+;;       ldr     w4, [x4, #8]
+;;       str     w4, [x0, #4]
+;;       mov     x4, #0x20
+;;       str     w4, [x0, #8]
+;;       mov     w5, #0x2a
+;;       str     w5, [x0, #0x18]
 ;;       str     w2, [x0, #0x10]
-;;       mov     w10, #0
-;;       str     w10, [x0, #0x14]
+;;       mov     w7, #0
+;;       str     w7, [x0, #0x14]
 ;;       ldur    x2, [sp, #0x10]
-;;       bl      #0x564
+;;       bl      #0x54c
 ;;       ├─╼ exception frame offset: SP = FP - 0xb0
-;;       ╰─╼ exception handler: tag=0, context at [SP+0x10], handler=0x114
-;;       b       #0x1f0
-;;  114: mov     w15, w0
-;;       mov     x1, #0x20
-;;       adds    x14, x15, x1
-;;       cset    x1, hs
-;;       tst     w1, #0xff
-;;       b.ne    #0x220
-;;  12c: ldur    x7, [sp, #0x10]
-;;       ldr     x2, [x7, #8]
-;;       ldr     x1, [x2, #0x28]
-;;       cmp     x14, x1
-;;       b.hi    #0x208
-;;  140: mov     x3, #0
-;;       ldr     x2, [x2, #0x20]
-;;       add     x0, x2, w0, uxtw
-;;       cmp     x14, x1
-;;       csel    x0, x3, x0, hi
+;;       ├─╼ exception handler: tag=0, context at [SP+0x10], handler=0x104
+;;       ╰─╼ debug frame state (after previous inst): func key DefinedWasmFunction(StaticModuleIndex(0), DefinedFuncIndex(0)), wasm PC 0x42, slot at FP-0xb0, locals , stack I32 @ slot+0x8
+;;       b       #0x1e0
+;;  104: mov     w12, w0
+;;       mov     x13, #0x20
+;;       adds    x12, x12, x13
+;;       b.hs    #0x210
+;;  114: ldur    x1, [sp, #0x10]
+;;       ldr     x14, [x1, #8]
+;;       ldr     x13, [x14, #0x20]
+;;       cmp     x12, x13
+;;       b.hi    #0x1f8
+;;  128: mov     x15, #0
+;;       ldr     x1, [x14, #0x18]
+;;       add     x0, x1, w0, uxtw
+;;       cmp     x12, x13
+;;       csel    x0, x15, x0, hi
 ;;       ldr     w0, [x0, #0x18]
 ;;       stur    w0, [sp, #8]
 ;;       ldur    x0, [sp, #0x10]
@@ -125,7 +121,7 @@
 ;;       ldur    x3, [sp, #0x10]
 ;;       blr     x0
 ;;       ╰─╼ debug frame state (after previous inst): func key DefinedWasmFunction(StaticModuleIndex(0), DefinedFuncIndex(0)), wasm PC 0x4a, slot at FP-0xb0, locals , stack I32 @ slot+0x8
-;;  178: ldur    x0, [sp, #0x10]
+;;  160: ldur    x0, [sp, #0x10]
 ;;       nop
 ;;       ├─╼ debug frame state (after previous inst): func key DefinedWasmFunction(StaticModuleIndex(0), DefinedFuncIndex(0)), wasm PC 0x4a, slot at FP-0xb0, locals , stack I32 @ slot+0x8
 ;;       ╰─╼ breakpoint patch: wasm PC 0x4a, patch bytes [18, 1, 0, 148]
@@ -144,39 +140,45 @@
 ;;       ldp     x27, x28, [sp], #0x10
 ;;       ldp     x29, x30, [sp], #0x10
 ;;       ret
-;;  1b4: mov     w3, #2
-;;  1b8: movk    w3, #0x400, lsl #16
-;;  1bc: ldur    x0, [sp, #0x10]
-;;  1c0: ldr     x2, [x0, #0x28]
-;;  1c4: ldr     w4, [x2, #8]
-;;  1c8: mov     w5, #0x20
-;;  1cc: mov     w6, #0x10
-;;  1d0: ldur    x2, [sp, #0x10]
-;;  1d4: bl      #0x3fc
-;;  1d8: ldur    x0, [sp, #0x10]
-;;  1dc: ldr     x3, [x0, #8]
-;;  1e0: ldr     x3, [x3, #0x20]
-;;  1e4: add     x0, x3, w2, uxtw
-;;  1e8: mov     x3, x2
-;;  1ec: b       #0xf0
-;;  1f0: mov     w3, #9
-;;  1f4: ldur    x2, [sp, #0x10]
-;;  1f8: bl      #0x464
-;;  1fc: ldur    x2, [sp, #0x10]
-;;  200: bl      #0x49c
+;;  19c: mov     x19, x2
+;;  1a0: mov     w3, #2
+;;  1a4: movk    w3, #0x400, lsl #16
+;;  1a8: ldur    x0, [sp, #0x10]
+;;  1ac: ldr     x0, [x0, #0x28]
+;;  1b0: ldr     w4, [x0, #8]
+;;  1b4: mov     w5, #0x20
+;;  1b8: mov     w6, #0x10
+;;  1bc: ldur    x2, [sp, #0x10]
+;;  1c0: bl      #0x3e4
 ;;       ╰─╼ debug frame state (after previous inst): func key DefinedWasmFunction(StaticModuleIndex(0), DefinedFuncIndex(0)), wasm PC 0x42, slot at FP-0xb0, locals , stack I32 @ slot+0x8
-;;  204: udf     #0xc11f
-;;  208: mov     w3, #0xfe
-;;  20c: ldur    x2, [sp, #0x10]
-;;  210: bl      #0x464
+;;  1c4: ldur    x0, [sp, #0x10]
+;;  1c8: ldr     x0, [x0, #8]
+;;  1cc: ldr     x0, [x0, #0x18]
+;;  1d0: add     x0, x0, w2, uxtw
+;;  1d4: mov     x3, x2
+;;  1d8: mov     x2, x19
+;;  1dc: b       #0xe4
+;;  1e0: mov     w3, #9
+;;  1e4: ldur    x2, [sp, #0x10]
+;;  1e8: bl      #0x44c
+;;       ╰─╼ debug frame state (after previous inst): func key DefinedWasmFunction(StaticModuleIndex(0), DefinedFuncIndex(0)), wasm PC 0x42, slot at FP-0xb0, locals , stack I32 @ slot+0x8
+;;  1ec: ldur    x2, [sp, #0x10]
+;;  1f0: bl      #0x484
+;;       ╰─╼ debug frame state (after previous inst): func key DefinedWasmFunction(StaticModuleIndex(0), DefinedFuncIndex(0)), wasm PC 0x42, slot at FP-0xb0, locals , stack I32 @ slot+0x8
+;;  1f4: udf     #0xc11f
+;;  1f8: mov     w3, #0xfe
+;;  1fc: ldur    x2, [sp, #0x10]
+;;  200: bl      #0x44c
+;;       ╰─╼ debug frame state (after previous inst): func key DefinedWasmFunction(StaticModuleIndex(0), DefinedFuncIndex(0)), wasm PC 0x37, slot at FP-0xb0, locals , stack 
+;;  204: ldur    x2, [sp, #0x10]
+;;  208: bl      #0x484
+;;       ╰─╼ debug frame state (after previous inst): func key DefinedWasmFunction(StaticModuleIndex(0), DefinedFuncIndex(0)), wasm PC 0x37, slot at FP-0xb0, locals , stack 
+;;  20c: udf     #0xc11f
+;;  210: mov     w3, #0xfe
 ;;  214: ldur    x2, [sp, #0x10]
-;;  218: bl      #0x49c
+;;  218: bl      #0x44c
 ;;       ╰─╼ debug frame state (after previous inst): func key DefinedWasmFunction(StaticModuleIndex(0), DefinedFuncIndex(0)), wasm PC 0x37, slot at FP-0xb0, locals , stack 
-;;  21c: udf     #0xc11f
-;;  220: mov     w3, #0xfe
-;;  224: ldur    x2, [sp, #0x10]
-;;  228: bl      #0x464
-;;  22c: ldur    x2, [sp, #0x10]
-;;  230: bl      #0x49c
+;;  21c: ldur    x2, [sp, #0x10]
+;;  220: bl      #0x484
 ;;       ╰─╼ debug frame state (after previous inst): func key DefinedWasmFunction(StaticModuleIndex(0), DefinedFuncIndex(0)), wasm PC 0x37, slot at FP-0xb0, locals , stack 
-;;  234: udf     #0xc11f
+;;  224: udf     #0xc11f

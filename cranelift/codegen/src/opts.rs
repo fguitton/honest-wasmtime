@@ -2,7 +2,7 @@
 
 mod div_const;
 
-use crate::egraph::{NewOrExistingInst, OptimizeCtx};
+use crate::egraph::{NewOrExistingInst, OptimizeCtx, inst_ctrl_type};
 pub use crate::ir::condcodes::{FloatCC, IntCC};
 use crate::ir::dfg::ValueDef;
 pub use crate::ir::immediates::{Ieee16, Ieee32, Ieee64, Ieee128, Imm64, Offset32, Uimm8, V128Imm};
@@ -114,8 +114,13 @@ where
                         return None;
                     }
                     ctx.ctx.extractor_fuel -= 1;
-                    let ty = ctx.ctx.func.dfg.value_type(value);
-                    trace!(" -> value of type {}", ty);
+                    // The type we yield is the instruction's controlling
+                    // type, matching what `make_inst` takes when a rule
+                    // constructs an instruction. For most opcodes this is
+                    // the result type, but e.g. `icmp`'s controlling type
+                    // is the operand type while its result is `i8`.
+                    let ty = inst_ctrl_type(&ctx.ctx.func.dfg, inst);
+                    trace!(" -> controlling type {}", ty);
                     return Some((ty, ctx.ctx.func.dfg.insts[inst]));
                 }
                 _ => {}
@@ -201,6 +206,19 @@ where
 impl<'a, 'b, 'c> generated_code::Context for IsleContext<'a, 'b, 'c> {
     isle_common_prelude_methods!();
 
+    fn zero_constant(&mut self, ty: Type) -> Constant {
+        let data = vec![0; ty.bytes() as usize];
+        self.ctx.func.dfg.constants.insert(data.into())
+    }
+
+    fn f16_zero(&mut self) -> Ieee16 {
+        Ieee16::with_bits(0)
+    }
+
+    fn ty_vector(&mut self, ty: Type) -> Option<Type> {
+        ty.is_vector().then_some(ty)
+    }
+
     type inst_data_value_etor_returns = InstDataEtorIter<'a, 'b, 'c>;
 
     fn inst_data_value_etor(&mut self, eclass: Value, returns: &mut InstDataEtorIter<'a, 'b, 'c>) {
@@ -267,6 +285,14 @@ impl<'a, 'b, 'c> generated_code::Context for IsleContext<'a, 'b, 'c> {
         block_call.block(&self.ctx.func.dfg.value_lists)
     }
 
+    fn colocated_func_ref(&mut self, func_ref: FuncRef) -> Option<FuncRef> {
+        if self.ctx.func.dfg.ext_funcs[func_ref].colocated {
+            Some(func_ref)
+        } else {
+            None
+        }
+    }
+
     fn just_trap_block(&mut self, block: &Block) -> Option<TrapCode> {
         self.ctx
             .branch_to_trap_analysis
@@ -288,6 +314,37 @@ impl<'a, 'b, 'c> generated_code::Context for IsleContext<'a, 'b, 'c> {
         }
     }
 
+    fn all_zero_etor(&mut self, (ty, inst_data): (Type, InstructionData)) -> Option<Type> {
+        let is_all_zero = match inst_data {
+            InstructionData::UnaryImm {
+                opcode: Opcode::Iconst,
+                imm,
+            } => imm.bits() == 0,
+            InstructionData::UnaryIeee16 {
+                opcode: Opcode::F16const,
+                imm,
+            } => imm.bits() == 0,
+            InstructionData::UnaryIeee32 {
+                opcode: Opcode::F32const,
+                imm,
+            } => imm.bits() == 0,
+            InstructionData::UnaryIeee64 {
+                opcode: Opcode::F64const,
+                imm,
+            } => imm.bits() == 0,
+            InstructionData::UnaryConst {
+                opcode: Opcode::F128const | Opcode::Vconst,
+                constant_handle,
+            } => {
+                let constant = self.ctx.func.dfg.constants.get(constant_handle);
+                constant.len() == ty.bytes() as usize && constant.iter().all(|&byte| byte == 0)
+            }
+            _ => false,
+        };
+
+        is_all_zero.then_some(ty)
+    }
+
     fn remat(&mut self, value: Value) -> Value {
         trace!("remat: {}", value);
         self.ctx.remat_values.insert(value);
@@ -306,6 +363,11 @@ impl<'a, 'b, 'c> generated_code::Context for IsleContext<'a, 'b, 'c> {
         let val = u128::from(val);
         let val = val | (val << 64);
         let imm = V128Imm(val.to_le_bytes());
+        self.ctx.func.dfg.constants.insert(imm.into())
+    }
+
+    fn scalar_to_vector_const64(&mut self, val: u64) -> Constant {
+        let imm = V128Imm(u128::from(val).to_le_bytes());
         self.ctx.func.dfg.constants.insert(imm.into())
     }
 

@@ -71,6 +71,10 @@ impl CompilerBuilder for Builder {
             bail!("Winch does not currently support guest-level debugging");
         }
 
+        if tunables.mmu_interruption {
+            bail!("Winch does not currently support MMU interruption");
+        }
+
         // Winch performs no LICM. Record that in its own flags so code that
         // consumes fuel carries `enable_licm=false`, as Cranelift's does.
         if tunables.consume_fuel {

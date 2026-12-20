@@ -13,16 +13,19 @@ mod async_dynamic;
 mod bindgen;
 mod call_hook;
 mod dynamic;
+mod fixed_length_list;
 mod func;
-mod handle_table_limit;
 mod import;
 mod instance;
 mod linker;
 mod macros;
+mod map;
 mod missing_async;
 mod nested;
 mod post_return;
 mod resources;
+mod stream_contract;
+mod stream_sync_dropped;
 mod strings;
 mod sync_call_inline;
 
@@ -90,8 +93,16 @@ impl ApiStyle {
     ) -> Result<()> {
         match self {
             ApiStyle::Sync => resource.resource_drop(store),
-            ApiStyle::Async | ApiStyle::AsyncNotConcurrent | ApiStyle::Concurrent => {
+            ApiStyle::Async | ApiStyle::AsyncNotConcurrent => {
                 resource.resource_drop_async(store).await
+            }
+            ApiStyle::Concurrent => {
+                store
+                    .run_concurrent(async |accessor| {
+                        resource.resource_drop_concurrent(accessor).await
+                    })
+                    .await??;
+                Ok(())
             }
         }
     }
@@ -99,61 +110,9 @@ impl ApiStyle {
 
 #[test]
 #[cfg_attr(miri, ignore)]
-fn components_importing_modules() -> Result<()> {
-    let engine = engine();
-
-    // FIXME: these components should actually get instantiated in `*.wast`
-    // tests once supplying imports has actually been implemented.
-
-    Component::new(
-        &engine,
-        r#"
-        (component
-            (import "a" (core module))
-        )
-        "#,
-    )?;
-
-    Component::new(
-        &engine,
-        r#"
-        (component
-            (import "a" (core module $m1
-                (import "" "" (func))
-                (import "" "x" (global i32))
-
-                (export "a" (table 1 funcref))
-                (export "b" (memory 1))
-                (export "c" (func (result f32)))
-                (export "d" (global i64))
-            ))
-
-            (core module $m2
-                (func (export ""))
-                (global (export "x") i32 i32.const 0)
-            )
-            (core instance $i2 (instantiate (module $m2)))
-            (core instance $i1 (instantiate (module $m1) (with "" (instance $i2))))
-
-            (core module $m3
-                (import "mod" "1" (memory 1))
-                (import "mod" "2" (table 1 funcref))
-                (import "mod" "3" (global i64))
-                (import "mod" "4" (func (result f32)))
-            )
-
-            (core instance $i3 (instantiate (module $m3)
-                (with "mod" (instance
-                    (export "1" (memory $i1 "b"))
-                    (export "2" (table $i1 "a"))
-                    (export "3" (global $i1 "d"))
-                    (export "4" (func $i1 "c"))
-                ))
-            ))
-        )
-        "#,
-    )?;
-
+fn map_type_enabled_by_default() -> Result<()> {
+    let engine = wasmtime::Engine::default();
+    Component::new(&engine, "(component (type (map string u32)))")?;
     Ok(())
 }
 
@@ -283,8 +242,8 @@ fn make_echo_component_with_params(type_definition: &str, params: &[Param]) -> S
             (func (export "echo") (param "a" $Foo) (result $Foo)
                 (canon lift
                     (core func $i "echo")
-                    (memory $i "memory")
-                    (realloc (func $i "realloc"))
+                    (memory (core memory $i "memory"))
+                    (realloc (core func $i "realloc"))
                 )
             )
         )"#

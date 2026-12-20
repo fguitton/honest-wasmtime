@@ -16,24 +16,24 @@
   )
 )
 ;; function u0:0(i64 vmctx, i64, i32, i64) -> i32 tail {
-;;     region0 = 112 ""
-;;     region1 = 90 ""
-;;     region2 = 73 ""
-;;     region3 = 123 ""
-;;     region4 = 34 ""
-;;     region5 = 221 ""
-;;     region6 = 10 ""
-;;     region7 = 219 ""
-;;     region8 = 38 ""
-;;     region9 = 249 ""
-;;     region10 = 12 ""
-;;     region11 = 70 ""
+;;     region0 = 123 ""
+;;     region1 = 25 ""
+;;     region2 = 13 ""
+;;     region3 = 93 ""
+;;     region4 = 211 ""
+;;     region5 = 99 ""
+;;     region6 = 117 ""
+;;     region7 = 130 ""
+;;     region8 = 134 ""
+;;     region9 = 160 ""
+;;     region10 = 120 ""
+;;     region11 = 100 ""
 ;;     gv0 = vmctx
 ;;     gv1 = load.i64 notrap aligned readonly can_move region0 gv0+8
-;;     gv2 = load.i64 notrap aligned region1 gv1+24
+;;     gv2 = load.i64 notrap aligned region1 gv1+16
 ;;     sig0 = (i64 vmctx, i64) -> i32 tail
 ;;     sig1 = (i64 vmctx, i32, i64) -> i64 tail
-;;     fn0 = colocated u805306368:7 sig1
+;;     fn0 = colocated u805306368:6 sig1
 ;;     stack_limit = gv2
 ;;
 ;;                                 block0(v0: i64, v1: i64, v2: i32, v3: i64):
@@ -59,8 +59,8 @@
 ;; @0049                               v27 = select_spectre_guard v20, v14, v25  ; v14 = 0
 ;; @0049                               store user6 aligned region6 v17, v27
 ;; @004d                               v43 = iconst.i64 -2
-;; @004d                               v44 = band v17, v43  ; v43 = -2
-;; @004d                               brif v17, block3(v44), block2
+;;                                     v57 = band v3, v43  ; v43 = -2
+;; @004d                               brif v17, block3(v57), block2
 ;;
 ;;                                 block2 cold:
 ;; @004d                               v46 = iconst.i32 0

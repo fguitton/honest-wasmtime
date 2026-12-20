@@ -1,19 +1,21 @@
 use crate::error::{OutOfMemory, Result, bail};
 use crate::module::{
     FuncRefIndex, Initializer, MemoryInitialization, Module, TableSegment, TableSegmentElements,
+    TableSegmentInit,
 };
 use crate::prelude::*;
 use crate::{
-    ConstExpr, ConstOp, DataIndex, DefinedFuncIndex, DefinedGlobalIndex, ElemIndex,
-    EngineOrModuleTypeIndex, EntityIndex, EntityType, FuncIndex, FuncKey, GlobalIndex, IndexType,
-    MemoryIndex, MemoryInitializer, ModuleInternedTypeIndex, ModuleStartup, ModuleTypesBuilder,
-    PanicOnOom as _, PassiveElemIndex, PrimaryMap, RuntimeDataIndex, StaticModuleIndex, TableIndex,
-    TableInitialValue, TableInitialization, Tag, TagIndex, Tunables, TypeConvert, TypeIndex,
-    WasmHeapTopType, WasmHeapType, WasmResult, WasmValType, WasmparserTypeConverter,
+    ConstExpr, ConstOp, DataIndex, DefinedFuncIndex, DefinedGlobalIndex, DefinedMemoryIndex,
+    DefinedTableIndex, ElemIndex, EngineOrModuleTypeIndex, EntityIndex, EntityType, FuncIndex,
+    FuncKey, GlobalIndex, IndexType, MemoryIndex, MemoryInitializer, ModuleInternedTypeIndex,
+    ModuleStartup, ModuleTypesBuilder, PanicOnOom as _, PassiveElemIndex, PrimaryMap,
+    RuntimeDataIndex, StaticModuleIndex, TableIndex, TableInitialValue, TableInitialization, Tag,
+    TagIndex, Trap, Tunables, TypeConvert, TypeIndex, WasmHeapTopType, WasmHeapType, WasmResult,
+    WasmValType, WasmparserTypeConverter,
 };
 use alloc::borrow::Cow;
-use cranelift_entity::SecondaryMap;
-use cranelift_entity::packed_option::ReservedValue;
+use cranelift_entity::packed_option::{PackedOption, ReservedValue};
+use cranelift_entity::{EntitySet, SecondaryMap};
 use std::collections::HashMap;
 use std::mem;
 use std::path::PathBuf;
@@ -43,10 +45,18 @@ pub struct ModuleEnvironment<'a, 'data> {
 pub enum FactInlineIntrinsic {
     /// `enter-sync-call`: push a deferred component-model thread inline.
     EnterSyncCall,
+
     /// `exit-sync-call`: pop the deferred thread inline on the fast path, or
     /// fall back to the out-of-line `exit-sync-call` libcall when the thread
     /// was promoted.
     ExitSyncCall,
+
+    /// `trap`: raise the given trap.
+    Trap(Trap),
+
+    /// An intrinsic that only exists for components.
+    #[cfg(feature = "component-model")]
+    Component(crate::component::FactComponentIntrinsic),
 }
 
 /// A statically-known function import.
@@ -68,6 +78,27 @@ impl From<FactInlineIntrinsic> for KnownFunc {
     fn from(intrinsic: FactInlineIntrinsic) -> Self {
         Self::FactIntrinsic(intrinsic)
     }
+}
+
+/// A statically-known import of a core Wasm global, memory, or table.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct KnownEntity<T> {
+    /// The module that defines this entity.
+    pub module: StaticModuleIndex,
+    /// The entity's index in the defining module's defined-entity index space.
+    pub index: T,
+}
+
+/// A statically-known import of a core wasm global.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum KnownGlobal {
+    /// A global defined by a module in the same component.
+    Defined(KnownEntity<DefinedGlobalIndex>),
+
+    /// A component instance's runtime-managed flags, such as its `may-leave`
+    /// flag.
+    #[cfg(feature = "component-model")]
+    ComponentInstanceFlags(crate::component::RuntimeComponentInstanceIndex),
 }
 
 /// The result of translating via `ModuleEnvironment`.
@@ -104,6 +135,88 @@ pub struct ModuleTranslation<'data> {
     /// `FuncKey::DefinedWasmFunction(..)`s, `FuncKey::Intrinsic(..)`s, and
     /// `FuncKey::FactInlineIntrinsic`s.
     pub known_imported_functions: SecondaryMap<FuncIndex, Option<KnownFunc>>,
+
+    /// For each function import, the function import whose `vmctx` this one
+    /// is statically guaranteed to always share, when that is not itself.
+    ///
+    /// Function imports that always resolve to functions from the same
+    /// instance hold the same `vmctx` pointer in their `VMFunctionImport`
+    /// slots, so they can all load the callee `vmctx` from a single slot and
+    /// let GVN collapse what would otherwise be many identical loads into one.
+    ///
+    /// No value means this import must use its own slot.
+    ///
+    /// Only filled in for modules compiled as part of a component.
+    pub imported_func_vmctx_representative: SecondaryMap<FuncIndex, PackedOption<FuncIndex>>,
+
+    /// Imported functions that never unwind a Wasm exception into their
+    /// caller, such as the host intrinsics imported by FACT adapter modules.
+    ///
+    /// Calls to these need no exception handlers, even inside a `try_table`.
+    pub imported_funcs_never_throw: EntitySet<FuncIndex>,
+
+    /// For each imported global, memory, or table, the single statically-known
+    /// defined entity that always satisfies that import, if any.
+    ///
+    /// This is used to access the entity via the defining module's precise
+    /// `AliasRegionKey::Defined{Global,Memory,Table}` region instead of the
+    /// conservative `AliasRegionKey::Public{Global,Memory,Table}` region that is
+    /// shared by every entity of that kind which crosses a module boundary.
+    ///
+    /// XXX: Being "known" requires more here than it does for functions: it is
+    /// not enough that *this* module's import is always the same entity,
+    /// *every* module that may import that entity must also always import that
+    /// same entity. Otherwise a function from one of those other modules, which
+    /// accesses the entity via the conservative region, could be inlined next
+    /// to one of our accesses via the precise region, and accessing the same
+    /// memory through two different alias regions is invalid.
+    ///
+    /// This extra condition is an artifact of this implementation, and how we
+    /// consume this data to choose the alias region for loads and stores to a
+    /// global/memory/table, not something inherent to knowing exactly which
+    /// entity satisfies a particular import. Really, there are two independent
+    /// axes here:
+    ///
+    /// 1. Is this import always satisfied by the same defined entity?
+    ///
+    /// 2. Is that entity's identity additionally known to *every* other module
+    ///    that may import it?
+    ///
+    /// Only alias regions need (2), but other theoretical optimizations could
+    /// be perfectly happy with just (1). For example, if we know that an import
+    /// of an immutable global is always a particular defined global, then we
+    /// could inline that global's value at each `global.get` of the import,
+    /// regardless what any other module does or does not know about that
+    /// global.
+    ///
+    /// TODO(#14164): Actually record (1) and (2) in separate maps, enabling
+    /// optimizations that rely on just (1) but not (2), instead of folding them
+    /// into this same map.
+    pub known_imported_globals: SecondaryMap<GlobalIndex, Option<KnownGlobal>>,
+
+    /// Same as `known_imported_globals`, but for memories.
+    pub known_imported_memories: SecondaryMap<MemoryIndex, Option<KnownEntity<DefinedMemoryIndex>>>,
+
+    /// Same as `known_imported_globals`, but for tables.
+    pub known_imported_tables: SecondaryMap<TableIndex, Option<KnownEntity<DefinedTableIndex>>>,
+
+    /// For each global defined by this module, whether every module that may
+    /// import this global always imports exactly this global.
+    ///
+    /// When this holds, accesses of the global may use its precise
+    /// `AliasRegionKey::DefinedGlobal` region even when the global is exported,
+    /// because every module that can reach it agrees on that same region. This
+    /// is vacuously true of globals that nothing in the component imports.
+    ///
+    /// This can only be determined by looking at the whole component, so it is
+    /// always `false` for standalone modules.
+    pub globals_known_to_importers: EntitySet<DefinedGlobalIndex>,
+
+    /// Same as [`Self::globals_known_to_importers`], but for memories.
+    pub memories_known_to_importers: EntitySet<DefinedMemoryIndex>,
+
+    /// Same as [`Self::globals_known_to_importers`], but for tables.
+    pub tables_known_to_importers: EntitySet<DefinedTableIndex>,
 
     /// A list of type signatures which are considered exported from this
     /// module, or those that can possibly be called. This list is sorted, and
@@ -226,6 +339,14 @@ impl<'data> ModuleTranslation<'data> {
             wasm_module_offset: 0,
             function_body_inputs: PrimaryMap::default(),
             known_imported_functions: SecondaryMap::default(),
+            imported_func_vmctx_representative: SecondaryMap::default(),
+            imported_funcs_never_throw: EntitySet::new(),
+            known_imported_globals: SecondaryMap::default(),
+            known_imported_memories: SecondaryMap::default(),
+            known_imported_tables: SecondaryMap::default(),
+            globals_known_to_importers: EntitySet::new(),
+            memories_known_to_importers: EntitySet::new(),
+            tables_known_to_importers: EntitySet::new(),
             exported_signatures: Vec::default(),
             debuginfo: DebugInfoData::default(),
             has_unparsed_debuginfo: false,
@@ -344,6 +465,7 @@ impl<'a, 'data> ModuleEnvironment<'a, 'data> {
         data: &'data [u8],
     ) -> Result<ModuleTranslation<'data>> {
         self.result.wasm = data;
+        self.result.module.has_shadow_memories = self.tunables.memory_watchpoints;
 
         for payload in parser.parse_all(data) {
             self.translate_payload(payload?)?;
@@ -635,6 +757,11 @@ impl<'a, 'data> ModuleEnvironment<'a, 'data> {
             Payload::ElementSection(elements) => {
                 self.validator.element_section(&elements)?;
 
+                // Whether writes to tables made so far during instantiation
+                // could be observed outside of this instance, which becomes
+                // true once an active segment applies to an imported table.
+                let mut side_effects_visible = false;
+
                 for (index, entry) in elements.into_iter().enumerate() {
                     let wasmparser::Element {
                         kind,
@@ -685,13 +812,45 @@ impl<'a, 'data> ModuleEnvironment<'a, 'data> {
                             let (offset, escaped) = ConstExpr::from_wasmparser(self, offset_expr)?;
                             debug_assert!(escaped.is_empty());
 
+                            // The spec's instantiation evaluates the
+                            // expressions of all element segments before
+                            // executing any active segment's `table.init`
+                            // (https://webassembly.github.io/spec/core/exec/modules.html#exec-instantiation).
+                            // So if any element expression may trap, and an
+                            // earlier write (including from this segment)
+                            // could be observed, then stage its evaluation
+                            // into a passive element segment, which is
+                            // evaluated before any active segment is applied.
+                            // Note that this passive segment isn't registered
+                            // in `passive_elem_map` so it's not reachable from
+                            // wasm itself.
+                            //
+                            // If no imported table has been written yet then a
+                            // trap is unobservable, so evaluating in place is
+                            // fine and avoids the extra copy.
+                            side_effects_visible |=
+                                self.result.module.is_imported_table(table_index);
+                            let init = if side_effects_visible && elements_may_trap(&elements) {
+                                let len = elements.len();
+                                let index = self
+                                    .result
+                                    .module
+                                    .passive_elements
+                                    .push((elements.ty(), len))?;
+                                self.result.passive_elements.push(elements);
+                                self.require_startup_func();
+                                TableSegmentInit::Staged { index, len }
+                            } else {
+                                TableSegmentInit::Direct(elements)
+                            };
+
                             self.result
                                 .table_initialization
                                 .segments
                                 .push(TableSegment {
                                     table_index,
                                     offset,
-                                    elements,
+                                    init,
                                 })?;
                             None
                         }
@@ -718,11 +877,15 @@ impl<'a, 'data> ModuleEnvironment<'a, 'data> {
                 }
             }
 
-            Payload::CodeSectionStart { count, range, .. } => {
-                self.validator.code_section_start(&range)?;
+            Payload::CodeSectionStart {
+                count,
+                unchecked_range,
+                ..
+            } => {
+                self.validator.code_section_start(&unchecked_range)?;
                 let cnt = usize::try_from(count).unwrap();
                 self.result.function_body_inputs.reserve_exact(cnt);
-                self.result.debuginfo.wasm_file.code_section_offset = range.start as u64;
+                self.result.debuginfo.wasm_file.code_section_offset = unchecked_range.start;
             }
 
             Payload::CodeSectionEntry(body) => {
@@ -1062,6 +1225,8 @@ and for re-adding support for interface types you can see this issue:
                 | wasmparser::Name::Data(_)
                 | wasmparser::Name::Tag(_)
                 | wasmparser::Name::Field(_)
+                | wasmparser::Name::Parameter(_)
+                | wasmparser::Name::TagParameter(_)
                 | wasmparser::Name::Unknown { .. } => {}
             }
         }
@@ -1104,8 +1269,19 @@ impl ModuleTranslation<'_> {
         max_image_size_always_allowed: u64,
         types: &mut ModuleTypesBuilder,
     ) {
-        if tunables.memory_init_cow {
+        // Memory images are installed before the module's startup function
+        // runs. If a table initializer can trap, using a memory image would
+        // initialize memory even though the startup function should trap
+        // before reaching the memory initializers.
+        if tunables.memory_init_cow && !self.table_initialization_may_trap() {
             self.try_static_init(page_size, max_image_size_always_allowed);
+        }
+
+        // Record/replay records every instance's startup as an activation,
+        // so whether a module has one must not depend on how its memories
+        // are initialized, which differs between engine configurations.
+        if tunables.rr.is_some() {
+            self.require_startup_func(types);
         }
 
         // If any memory is statically initialized, and if that memory has an
@@ -1157,6 +1333,35 @@ impl ModuleTranslation<'_> {
             cur += len;
             assert_eq!(idx, i);
         }
+    }
+
+    /// Returns whether an active table initializer may trap during startup.
+    ///
+    /// Memory images are installed while allocating an instance, before the
+    /// startup function executes. Therefore a memory image cannot be used when
+    /// a table initializer might trap: doing so would make the memory
+    /// observable even though execution should stop before reaching the memory
+    /// initializers.
+    fn table_initialization_may_trap(&self) -> bool {
+        self.table_initialization.segments.iter().any(|segment| {
+            let offset = match segment.offset.ops() {
+                &[ConstOp::I32Const(offset)] => u64::from(offset.cast_unsigned()),
+                &[ConstOp::I64Const(offset)] => offset.cast_unsigned(),
+                // A dynamic offset cannot be proven to be in bounds here.
+                _ => return true,
+            };
+            let top = match offset.checked_add(segment.init.len()) {
+                Some(top) => top,
+                None => return true,
+            };
+            if top > self.module.tables[segment.table_index].limits.min {
+                return true;
+            }
+            match &segment.init {
+                TableSegmentInit::Direct(elements) => elements_may_trap(elements),
+                TableSegmentInit::Staged { .. } => true,
+            }
+        })
     }
 
     /// Attempts to convert segmented memory initialization into static
@@ -1496,7 +1701,7 @@ impl ModuleTranslation<'_> {
             // Get the end of this segment. If out-of-bounds, or too
             // large for our dense table representation, then skip the
             // segment.
-            let top = match offset.checked_add(segment.elements.len()) {
+            let top = match offset.checked_add(segment.init.len()) {
                 Some(top) => top,
                 None => break,
             };
@@ -1524,9 +1729,10 @@ impl ModuleTranslation<'_> {
 
             // Function indices can be optimized here, but fully general
             // expressions are deferred to get evaluated at runtime.
-            let function_elements = match &segment.elements {
-                TableSegmentElements::Functions(indices) => indices,
-                TableSegmentElements::Expressions { .. } => break,
+            let function_elements = match &segment.init {
+                TableSegmentInit::Direct(TableSegmentElements::Functions(indices)) => indices,
+                TableSegmentInit::Direct(TableSegmentElements::Expressions { .. })
+                | TableSegmentInit::Staged { .. } => break,
             };
 
             match &self.table_initialization.initial_values[defined_index] {
@@ -1580,5 +1786,15 @@ impl ModuleTranslation<'_> {
             ModuleStartup::Always(_) | ModuleStartup::IfMemoriesNeedInit(_) => return,
         };
         self.module.startup = ModuleStartup::IfMemoriesNeedInit(ty);
+    }
+}
+
+/// Returns whether evaluating any element of `elements` may trap.
+fn elements_may_trap(elements: &TableSegmentElements) -> bool {
+    match elements {
+        TableSegmentElements::Functions(_) => false,
+        TableSegmentElements::Expressions { exprs, .. } => exprs
+            .iter()
+            .any(|expr| expr.ops().iter().any(|op| op.may_trap())),
     }
 }

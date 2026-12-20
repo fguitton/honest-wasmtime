@@ -12,6 +12,7 @@ use crate::{
 };
 use crate::{FuncType, ValType};
 use alloc::sync::Arc;
+use core::fmt;
 use core::ops::Range;
 use core::ptr::NonNull;
 #[cfg(feature = "std")]
@@ -22,7 +23,7 @@ use wasmtime_environ::component::{
     TrampolineIndex, TypeComponentIndex, TypeFuncIndex, UnsafeIntrinsic, VMComponentOffsets,
 };
 use wasmtime_environ::{Abi, CompiledFunctionsTable, FuncKey, TypeTrace, WasmChecksum};
-use wasmtime_environ::{FunctionLoc, HostPtr, ObjectKind, PrimaryMap};
+use wasmtime_environ::{FunctionLoc, HostPtr, ObjectKind};
 
 /// A compiled WebAssembly Component.
 ///
@@ -60,6 +61,19 @@ pub struct Component {
     inner: Arc<ComponentInner>,
 }
 
+// SAFETY: restating what rustc already infers to reduce work on rustc.
+//
+// See comments on the similar impls for `Engine` for more details.
+unsafe impl Send for Component {}
+unsafe impl Sync for Component {}
+
+fn _assert_send_sync(e: &Component) {
+    fn _assert<T: Send + Sync>(_: &T) {}
+    let Component { inner } = e;
+    _assert(e);
+    _assert(inner);
+}
+
 struct ComponentInner {
     /// Unique id for this component within this process.
     ///
@@ -75,7 +89,7 @@ struct ComponentInner {
 
     /// Core wasm modules that the component defined internally, indexed by the
     /// compile-time-assigned `ModuleUpvarIndex`.
-    static_modules: PrimaryMap<StaticModuleIndex, Module>,
+    static_modules: TryPrimaryMap<StaticModuleIndex, Module>,
 
     /// Code-related information such as the compiled artifact, type
     /// information, etc.
@@ -98,6 +112,12 @@ struct ComponentInner {
 
     /// The checksum of the source binary from which the module was compiled.
     checksum: WasmChecksum,
+}
+
+impl fmt::Debug for Component {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Component").finish_non_exhaustive()
+    }
 }
 
 pub(crate) struct AllCallFuncPointers {
@@ -424,7 +444,7 @@ impl Component {
             Some(artifacts) => artifacts,
             None => postcard::from_bytes(code_memory.wasmtime_info())?,
         };
-        let index = Arc::new(index);
+        let index = try_new::<Arc<_>>(index)?;
 
         // Validate that the component can be used with the current instance
         // allocator.
@@ -445,8 +465,8 @@ impl Component {
 
         // Assemble the `EngineCode` artifact which is shared by all core wasm
         // modules as well as the final component.
-        let types = Arc::new(types);
-        let code = Arc::new(EngineCode::new(code_memory, signatures, types.into())?);
+        let types = try_new::<Arc<_>>(types)?;
+        let code = try_new::<Arc<_>>(EngineCode::new(code_memory, signatures, types.into())?)?;
 
         // Convert all information about static core wasm modules into actual
         // `Module` instances by converting each `CompiledModuleInfo`, the
@@ -456,9 +476,9 @@ impl Component {
             .map(|(_, info)| {
                 Module::from_parts_raw(engine, code.clone(), info, index.clone(), false)
             })
-            .collect::<Result<_>>()?;
+            .try_collect::<_, Error>()?;
 
-        let realloc_func_type = Arc::new(FuncType::new(
+        let realloc_func_type = try_new::<Arc<_>>(FuncType::try_new(
             engine,
             (0..4).map(|_| {
                 if cfg!(feature = "component-model-memory64-only") {
@@ -472,10 +492,10 @@ impl Component {
             } else {
                 ValType::I32
             }],
-        ));
+        )?)?;
 
         Ok(Component {
-            inner: Arc::new(ComponentInner {
+            inner: try_new::<Arc<_>>(ComponentInner {
                 id: CompiledModuleId::new(),
                 engine: engine.clone(),
                 ty,
@@ -485,7 +505,7 @@ impl Component {
                 index,
                 realloc_func_type,
                 checksum,
-            }),
+            })?,
         })
     }
 
@@ -908,6 +928,22 @@ impl Component {
         &self.inner.engine
     }
 
+    /// Is this `Component` the same as another?
+    ///
+    /// Ordinarily, component identity does not matter: a Wasmtime user
+    /// will create or obtain a component from some source and
+    /// instantiate it, and any two `Component` objects created from the
+    /// same source component are interchangeable. However, introspecting
+    /// component identity may be useful when examining Wasm VM state,
+    /// e.g. via debug APIs. It is guaranteed that `Component::same`
+    /// returns true for `Component` objects that reference the same
+    /// underlying component (e.g., one created via a `clone` of the
+    /// other).
+    #[inline]
+    pub fn same(a: &Component, b: &Component) -> bool {
+        Arc::ptr_eq(&a.inner, &b.inner)
+    }
+
     pub(crate) fn realloc_func_ty(&self) -> &Arc<FuncType> {
         &self.inner.realloc_func_type
     }
@@ -1041,8 +1077,8 @@ mod tests {
             r#"
                 (component
                     (core module
-                        (memory 1)
-                        (data (i32.const 100) "abcd")
+                        (memory i64 1)
+                        (data (i64.const 100) "abcd")
                     )
                 )
             "#,
@@ -1061,8 +1097,8 @@ mod tests {
         let wat = r#"
                 (component
                     (core module
-                        (memory 1)
-                        (data (i32.const 0) "1234")
+                        (memory i64 1)
+                        (data (i64.const 0) "1234")
                         (func (export "f") (param i32) (result i32)
                             local.get 0)))
             "#;

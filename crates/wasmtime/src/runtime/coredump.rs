@@ -1,7 +1,7 @@
 use crate::hash_map::HashMap;
 use crate::prelude::*;
 use crate::{
-    AsContextMut, FrameInfo, Global, HeapType, Instance, Memory, Module, StoreContextMut, Val,
+    AsContextMut, FrameInfo, Global, HeapTopType, Instance, Memory, Module, StoreContextMut, Val,
     ValType, WasmBacktrace, store::StoreOpaque,
 };
 use std::fmt;
@@ -29,7 +29,6 @@ use std::fmt;
 /// [`Func::call`]: crate::Func::call
 /// [`Instance::new`]: crate::Instance::new
 pub struct WasmCoreDump {
-    name: String,
     modules: Vec<Module>,
     instances: Vec<Instance>,
     memories: Vec<Memory>,
@@ -52,7 +51,6 @@ impl WasmCoreDump {
         store.for_each_global(|_store, global| store_globals.push(global));
 
         WasmCoreDump {
-            name: String::from("store_name"),
             modules,
             instances,
             memories: store_memories,
@@ -130,7 +128,10 @@ impl WasmCoreDump {
                     maximum: ty.maximum(),
                     memory64: ty.is_64(),
                     shared: ty.is_shared(),
-                    page_size_log2: None,
+                    page_size_log2: match ty.page_size_log2() {
+                        16 => None,
+                        n => Some(n.into()),
+                    },
                 });
 
                 // Attach the memory data, balancing number of data segments and
@@ -144,7 +145,7 @@ impl WasmCoreDump {
                 // into reasonably-sized chunks and then trim runs of zeroes
                 // from the start and end of each chunk.
                 const CHUNK_SIZE: usize = 4096;
-                for (i, chunk) in mem.data(&store).chunks_exact(CHUNK_SIZE).enumerate() {
+                for (i, chunk) in mem.data(&store).chunks(CHUNK_SIZE).enumerate() {
                     if let Some(start) = chunk.iter().position(|byte| *byte != 0) {
                         let end = chunk.iter().rposition(|byte| *byte != 0).unwrap() + 1;
                         let offset = i * CHUNK_SIZE + start;
@@ -185,13 +186,21 @@ impl WasmCoreDump {
                     // what a concrete type reference's index is in the local
                     // core dump index space.
                     ValType::Ref(r) => match r.heap_type().top() {
-                        HeapType::Extern => wasm_encoder::ValType::EXTERNREF,
-
-                        HeapType::Func => wasm_encoder::ValType::FUNCREF,
-
-                        HeapType::Any => wasm_encoder::ValType::Ref(wasm_encoder::RefType::ANYREF),
-
-                        ty => unreachable!("not a top type: {ty:?}"),
+                        HeapTopType::Extern => wasm_encoder::ValType::EXTERNREF,
+                        HeapTopType::Func => wasm_encoder::ValType::FUNCREF,
+                        HeapTopType::Any => {
+                            wasm_encoder::ValType::Ref(wasm_encoder::RefType::ANYREF)
+                        }
+                        HeapTopType::Exn => {
+                            wasm_encoder::ValType::Ref(wasm_encoder::RefType::EXNREF)
+                        }
+                        HeapTopType::Cont => {
+                            wasm_encoder::ValType::Ref(wasm_encoder::RefType::new_abstract(
+                                wasm_encoder::AbstractHeapType::Cont,
+                                true,
+                                false,
+                            ))
+                        }
                     },
                 };
                 let init = match g.get(&mut store) {
@@ -269,6 +278,11 @@ impl WasmCoreDump {
 
                 let module_index = module_to_index[&module.id()];
 
+                // Core dumps are best-effort and may not capture every memory
+                // referenced by an instance. In particular, shared memories
+                // are intentionally omitted because their data cannot be
+                // safely read through `Memory`. Use an invalid index for any
+                // absent memory instead of panicking while serializing.
                 let memories = instance
                     .all_memories(store.0)
                     .filter_map(|(_, m)| m.unshared())
@@ -280,11 +294,22 @@ impl WasmCoreDump {
                     })
                     .collect::<Vec<_>>();
 
+                // Component adapter modules can import runtime-managed globals,
+                // such as component instance flags, whose definitions are not
+                // enumerated by `StoreOpaque::for_each_global`. These globals
+                // are visible through `Instance::all_globals` but absent from
+                // the dump's globals section, so use an invalid index rather
+                // than panicking while serializing.
                 let globals = instance
                     .all_globals(store.0)
                     .collect::<Vec<_>>()
                     .into_iter()
-                    .map(|(_i, global)| global_to_idx[&global.hash_key(&store.0)])
+                    .map(|(_i, global)| {
+                        global_to_idx
+                            .get(&global.hash_key(&store.0))
+                            .copied()
+                            .unwrap_or(u32::MAX)
+                    })
                     .collect::<Vec<_>>();
 
                 instances.instance(module_index, memories, globals);
@@ -324,31 +349,7 @@ impl WasmCoreDump {
 
 impl fmt::Display for WasmCoreDump {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        writeln!(f, "wasm coredump generated while executing {}:", self.name)?;
-        writeln!(f, "modules:")?;
-        for module in self.modules.iter() {
-            writeln!(f, "  {}", module.name().unwrap_or("<module>"))?;
-        }
-
-        writeln!(f, "instances:")?;
-        for instance in self.instances.iter() {
-            writeln!(f, "  {instance:?}")?;
-        }
-
-        writeln!(f, "memories:")?;
-        for memory in self.memories.iter() {
-            writeln!(f, "  {memory:?}")?;
-        }
-
-        writeln!(f, "globals:")?;
-        for global in self.globals.iter() {
-            writeln!(f, "  {global:?}")?;
-        }
-
-        writeln!(f, "backtrace:")?;
-        write!(f, "{}", self.backtrace)?;
-
-        Ok(())
+        write!(f, "wasm core dump captured")
     }
 }
 

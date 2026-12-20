@@ -66,8 +66,8 @@ enum CacheEvent {
 impl Worker {
     pub(super) fn start_new(cache_config: &CacheConfig) -> Self {
         let queue_size = match cache_config.worker_event_queue_size() {
-            num if num <= usize::max_value() as u64 => num as usize,
-            _ => usize::max_value(),
+            num if num <= usize::MAX as u64 => num as usize,
+            _ => usize::MAX,
         };
         let (tx, rx) = sync_channel(queue_size);
 
@@ -222,45 +222,60 @@ impl WorkerThread {
         }
     }
 
-    #[cfg(target_os = "fuchsia")]
     fn lower_thread_priority() {
-        // TODO This needs to use Fuchsia thread profiles
-        // https://fuchsia.dev/fuchsia-src/reference/kernel_objects/profile
-        warn!(
-            "Lowering thread priority on Fuchsia is currently a noop. It might affect application performance."
-        );
-    }
+        cfg_select! {
+            // On Linux the nice value is per thread, so this only lowers the
+            // priority of the worker thread. On other Unix platforms `nice`
+            // applies to the whole process, so it is not used there.
+            // http://man7.org/linux/man-pages/man7/sched.7.html
+            any(target_os = "linux", target_os = "android") => {
+                const NICE_DELTA_FOR_BACKGROUND_TASKS: i32 = 3;
 
-    #[cfg(target_os = "windows")]
-    fn lower_thread_priority() {
-        use windows_sys::Win32::System::Threading::*;
-
-        // https://docs.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-setthreadpriority
-        // https://docs.microsoft.com/en-us/windows/win32/procthread/scheduling-priorities
-
-        if unsafe { SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN) } == 0 {
-            warn!(
-                "Failed to lower worker thread priority. It might affect application performance."
-            );
-        }
-    }
-
-    #[cfg(not(any(target_os = "windows", target_os = "fuchsia")))]
-    fn lower_thread_priority() {
-        // http://man7.org/linux/man-pages/man7/sched.7.html
-
-        const NICE_DELTA_FOR_BACKGROUND_TASKS: i32 = 3;
-
-        match rustix::process::nice(NICE_DELTA_FOR_BACKGROUND_TASKS) {
-            Ok(current_nice) => {
-                debug!("New nice value of worker thread: {current_nice}");
+                match rustix::process::nice(NICE_DELTA_FOR_BACKGROUND_TASKS) {
+                    Ok(current_nice) => {
+                        debug!("New nice value of worker thread: {current_nice}");
+                    }
+                    Err(err) => {
+                        warn!(
+                            "Failed to lower worker thread priority ({err:?}). It might affect application performance."
+                        );
+                    }
+                };
             }
-            Err(err) => {
+            // https://github.com/apple-oss-distributions/libpthread/blob/main/include/pthread/qos.h
+            target_os = "macos" => {
+                let qos = libc::qos_class_t::QOS_CLASS_BACKGROUND;
+                if unsafe { libc::pthread_set_qos_class_self_np(qos, 0) } != 0 {
+                    warn!(
+                        "Failed to lower worker thread priority. It might affect application performance."
+                    );
+                }
+            }
+            target_os = "windows" => {
+                use windows_sys::Win32::System::Threading::*;
+
+                // https://docs.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-setthreadpriority
+                // https://docs.microsoft.com/en-us/windows/win32/procthread/scheduling-priorities
+
+                let ret =
+                    unsafe { SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN) };
+                if ret == 0 {
+                    warn!(
+                        "Failed to lower worker thread priority. It might affect application performance."
+                    );
+                }
+            }
+            target_os = "fuchsia" => {
+                // TODO This needs to use Fuchsia thread profiles
+                // https://fuchsia.dev/fuchsia-src/reference/kernel_objects/profile
                 warn!(
-                    "Failed to lower worker thread priority ({err:?}). It might affect application performance."
+                    "Lowering thread priority on Fuchsia is currently a noop. It might affect application performance."
                 );
             }
-        };
+            _ => {
+                debug!("Lowering the worker thread priority is not supported on this platform.");
+            }
+        }
     }
 
     /// Increases the usage counter and recompresses the file
@@ -437,18 +452,17 @@ impl WorkerThread {
         trace!("Trying to clean up cache");
 
         let mut cache_index = self.list_cache_contents();
-        let future_tolerance = SystemTime::now()
-            .checked_add(
-                self.cache_config
-                    .allowed_clock_drift_for_files_from_future(),
-            )
-            .expect("Brace your cache, the next Big Bang is coming (time overflow)");
+        let future_tolerance = SystemTime::now().checked_add(
+            self.cache_config
+                .allowed_clock_drift_for_files_from_future(),
+        );
+        let from_far_future = |mt: &SystemTime| future_tolerance.as_ref().is_some_and(|t| mt > t);
         cache_index.sort_unstable_by(|lhs, rhs| {
             // sort by age
             use CacheEntry::*;
             match (lhs, rhs) {
                 (Recognized { mtime: lhs_mt, .. }, Recognized { mtime: rhs_mt, .. }) => {
-                    match (*lhs_mt > future_tolerance, *rhs_mt > future_tolerance) {
+                    match (from_far_future(lhs_mt), from_far_future(rhs_mt)) {
                         // later == younger
                         (false, false) => rhs_mt.cmp(lhs_mt),
                         // files from far future are treated as oldest recognized files
@@ -476,17 +490,15 @@ impl WorkerThread {
 
         let total_size_limit = self.cache_config.files_total_size_soft_limit();
         let file_count_limit = self.cache_config.file_count_soft_limit();
-        let tsl_if_deleting = total_size_limit
-            .checked_mul(
-                self.cache_config
-                    .files_total_size_limit_percent_if_deleting() as u64,
-            )
-            .unwrap()
-            / 100;
-        let fcl_if_deleting = file_count_limit
-            .checked_mul(self.cache_config.file_count_limit_percent_if_deleting() as u64)
-            .unwrap()
-            / 100;
+        let tsl_if_deleting = percent_of(
+            total_size_limit,
+            self.cache_config
+                .files_total_size_limit_percent_if_deleting(),
+        );
+        let fcl_if_deleting = percent_of(
+            file_count_limit,
+            self.cache_config.file_count_limit_percent_if_deleting(),
+        );
 
         for (idx, item) in cache_index.iter().enumerate() {
             let size = if let CacheEntry::Recognized { size, .. } = item {
@@ -731,6 +743,19 @@ impl WorkerThread {
         enter_dir(&mut vec, self.directory(), 0, &self.cache_config);
         vec
     }
+}
+
+/// Returns `value * percent / 100`, rounded down, without overflowing.
+///
+/// Soft limits are arbitrary `u64` values (nothing bounds them in the config
+/// validation), so computing `value * percent` directly can overflow, e.g. for
+/// `u64::MAX` and `70%`. Splitting the value keeps every intermediate result
+/// within `u64`: with `value = 100 * q + r` the result is
+/// `(q * percent) + ((r * percent) / 100)`, and both terms are at most `value`
+/// because `percent` is at most 100 (see `CacheConfig::validate`).
+fn percent_of(value: u64, percent: u8) -> u64 {
+    let percent = u64::from(percent);
+    (value / 100) * percent + ((value % 100) * percent) / 100
 }
 
 fn read_stats_file(path: &Path) -> Option<ModuleCacheStatistics> {

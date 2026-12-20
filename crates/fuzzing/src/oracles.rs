@@ -11,8 +11,6 @@
 //! panicking.
 
 pub mod component_api;
-#[cfg(feature = "fuzz-spec-interpreter")]
-pub mod diff_spec;
 pub mod diff_wasmi;
 pub mod diff_wasmtime;
 pub mod dummy;
@@ -44,7 +42,7 @@ use std::time::{Duration, Instant};
 use wasmtime::*;
 use wasmtime_wast::WastContext;
 
-#[cfg(feature = "v8")]
+#[cfg(v8)]
 mod diff_v8;
 
 static CNT: AtomicUsize = AtomicUsize::new(0);
@@ -96,9 +94,15 @@ struct LimitsState {
 /// most interesting behavior.
 const MAX_MEMORY: usize = 1 << 30;
 
-/// Allow up to 4G of bytes to be copied (conservatively) which should enable
+/// Maximum number of bytes to be copied (conservatively) which should enable
 /// growth up to `MAX_MEMORY` or at least up to a relatively large amount.
-const MAX_MEMORY_MOVED: usize = 4 << 30;
+///
+/// Set to 4G on 64-bit platforms but a bit smaller on 32.
+const MAX_MEMORY_MOVED: usize = if cfg!(target_pointer_width = "32") {
+    1 << 30
+} else {
+    4 << 30
+};
 
 impl StoreLimits {
     /// Creates the default set of limits for all fuzzing stores.
@@ -127,7 +131,7 @@ impl StoreLimits {
         if self
             .0
             .remaining_copy_allowance
-            .fetch_update(SeqCst, SeqCst, |remaining| remaining.checked_sub(prev_size))
+            .try_update(SeqCst, SeqCst, |remaining| remaining.checked_sub(prev_size))
             .is_err()
         {
             self.0.oom.store(true, SeqCst);
@@ -140,7 +144,7 @@ impl StoreLimits {
         match self
             .0
             .remaining_memory
-            .fetch_update(SeqCst, SeqCst, |remaining| remaining.checked_sub(amt))
+            .try_update(SeqCst, SeqCst, |remaining| remaining.checked_sub(amt))
         {
             Ok(_) => true,
             Err(_) => {
@@ -620,6 +624,12 @@ pub fn wast_test(u: &mut arbitrary::Unstructured<'_>) -> arbitrary::Result<()> {
 
     let test = &test.test;
 
+    // FIXME(#14222) stack-switching and asan aren't integrated yet, so skip
+    // stack-switching tests when asan is enabled.
+    if cfg!(asan) && test.config.stack_switching == Some(true) {
+        return Err(arbitrary::Error::IncorrectFormat);
+    }
+
     if test.config.component_model_async() || u.arbitrary()? {
         fuzz_config.enable_async(u)?;
     }
@@ -628,6 +638,17 @@ pub fn wast_test(u: &mut arbitrary::Unstructured<'_>) -> arbitrary::Result<()> {
     // fuzzer and we also limit memory growth which would cause the test to
     // fail.
     if test.config.hogs_memory.unwrap_or(false) {
+        return Err(arbitrary::Error::IncorrectFormat);
+    }
+
+    // Like integration tests skip all pooling allocator tests on 32-bit
+    // platforms.
+    if cfg!(target_pointer_width = "32")
+        && matches!(
+            fuzz_config.wasmtime.strategy,
+            generators::InstanceAllocationStrategy::Pooling(_)
+        )
+    {
         return Err(arbitrary::Error::IncorrectFormat);
     }
 
@@ -672,9 +693,31 @@ pub fn wast_test(u: &mut arbitrary::Unstructured<'_>) -> arbitrary::Result<()> {
         wasmtime_wast::Async::Yes
     };
     log::debug!("async: {async_:?}");
-    let engine = Engine::new(&fuzz_config.to_wasmtime()).unwrap();
+
+    // The test's configuration is layered on top of the fuzz configuration toe
+    // ensure that any explicitly specified configuration overrides whatever the
+    // fuzz-generated input selected.
+    //
+    // With some fuzz-generated configurations this might end up causing
+    // `Engine` creation to fail due to invalid settings. The
+    // `make_internally_consistent` method generally handles that but that works
+    // on fuzz-generated configuration, not `CommonOptions`, so just throw out
+    // the test case here in that situation.
+    let mut opts = fuzz_config.to_common_options();
+    test.config
+        .apply(&mut opts)
+        .expect("invalid `flags` in wast test");
+    let engine = match Engine::new(&fuzz_config.to_wasmtime_with(&mut opts)) {
+        Ok(engine) => engine,
+        Err(e) => {
+            log::debug!("failed to create engine: {e:?}");
+            return Err(arbitrary::Error::IncorrectFormat);
+        }
+    };
+
     let mut wast_context = WastContext::new(&engine, async_, move |store| {
         fuzz_config.configure_store_epoch_and_fuel(store);
+        opts.configure_store(store).unwrap();
     });
     wast_context.ignore_error_messages(test.config.spec_test.unwrap_or(false));
     wast_context
@@ -862,6 +905,21 @@ pub fn gc_ops(mut fuzz_config: generators::Config, mut ops: GcOps) -> Result<usi
 
         linker.define(&store, "", "take_eq", func).unwrap();
 
+        let func_ty = FuncType::new(
+            store.engine(),
+            vec![ValType::Ref(RefType::new(true, HeapType::Array))],
+            vec![],
+        );
+
+        let func = Func::new(&mut store, func_ty, {
+            move |_caller: Caller<'_, StoreLimits>, _params, _results| {
+                log::info!("gc_ops: take_array(<ref null array>)");
+                Ok(())
+            }
+        });
+
+        linker.define(&store, "", "take_array", func).unwrap();
+
         // `take_i31` receives an `i31ref` along with the guest's inline
         // `i31.get_s` and `i31.get_u` results, and asserts that the host's own
         // view of the i31 matches the values the Wasm instructions produced.
@@ -893,12 +951,12 @@ pub fn gc_ops(mut fuzz_config: generators::Config, mut ops: GcOps) -> Result<usi
         for imp in module.imports() {
             if imp.module() == "" {
                 let name = imp.name();
-                if name.starts_with("take_struct_") {
+                if name.starts_with("take_struct_") || name.starts_with("take_array_") {
                     if let wasmtime::ExternType::Func(ft) = imp.ty() {
                         let imp_name = name.to_string();
                         let func =
                             Func::new(&mut store, ft.clone(), move |_caller, _params, _results| {
-                                log::info!("gc_ops: {imp_name}(<typed structref>)");
+                                log::info!("gc_ops: {imp_name}(<typed ref>)");
                                 Ok(())
                             });
                         linker.define(&store, "", name, func).unwrap();
@@ -919,10 +977,10 @@ pub fn gc_ops(mut fuzz_config: generators::Config, mut ops: GcOps) -> Result<usi
             );
             let args: Vec<_> = (0..ops.limits.num_params)
                 .map(|_| {
-                    Ok(Val::ExternRef(Some(ExternRef::new(
+                    Ok(Val::from(ExternRef::new(
                         &mut scope,
                         CountDrops::new(&expected_drops, num_dropped.clone()),
-                    )?)))
+                    )?))
                 })
                 .collect::<Result<_>>()?;
             log::info!(
@@ -930,10 +988,11 @@ pub fn gc_ops(mut fuzz_config: generators::Config, mut ops: GcOps) -> Result<usi
                 ops.limits.num_globals
             );
 
-            // The generated function should always return a trap. The only two
-            // valid traps are table-out-of-bounds which happens through `table.get`
-            // and `table.set` generated or an out-of-fuel trap. Otherwise any other
-            // error is unexpected and should fail fuzzing.
+            // The generated function should always return a trap. The valid
+            // traps are table-out-of-bounds (through `table.get`/`table.set`),
+            // array-out-of-bounds (through `array.get`/`array.set`), or an
+            // out-of-fuel trap. Otherwise any other error is unexpected and
+            // should fail fuzzing.
             log::info!("gc_ops: calling into Wasm `run` function");
             let err = run.call(&mut scope, &args, &mut []).unwrap_err();
             if err.is::<GcHeapOutOfMemory<CountDrops>>() || err.is::<GcHeapOutOfMemory<()>>() {
@@ -943,7 +1002,10 @@ pub fn gc_ops(mut fuzz_config: generators::Config, mut ops: GcOps) -> Result<usi
                     .downcast::<Trap>()
                     .expect("if not GC oom, error should be a Wasm trap");
                 match trap {
-                    Trap::TableOutOfBounds | Trap::OutOfFuel | Trap::AllocationTooLarge => {}
+                    Trap::TableOutOfBounds
+                    | Trap::ArrayOutOfBounds
+                    | Trap::OutOfFuel
+                    | Trap::AllocationTooLarge => {}
                     _ => panic!("unexpected trap: {trap}"),
                 }
             }
@@ -979,17 +1041,9 @@ pub fn gc_ops(mut fuzz_config: generators::Config, mut ops: GcOps) -> Result<usi
 
 /// Execute a series of exception-related operations.
 pub fn exception_ops(mut fuzz_config: generators::Config, mut ops: ExceptionOps) -> Result<()> {
-    match fuzz_config.wasmtime.compiler_strategy {
-        // Winch doesn't support exceptions; force to Cranelift.
-        CompilerStrategy::Winch => {
-            fuzz_config.wasmtime.compiler_strategy = CompilerStrategy::CraneliftNative;
-        }
-        CompilerStrategy::CraneliftNative | CompilerStrategy::CraneliftPulley => {}
-    }
-
     let module_cfg = &mut fuzz_config.module_config.config;
-    // Force exceptions + GC on (exceptions require GC).
-    module_cfg.gc_enabled = true;
+    // Force exceptions, but don't force Wasm GC on: Winch doesn't support it,
+    // and Cranelift should use its generated GC setting.
     module_cfg.exceptions_enabled = true;
     module_cfg.reference_types_enabled = true;
 
@@ -1323,6 +1377,7 @@ mod tests {
             | WasmFeatures::FUNCTION_REFERENCES
             | WasmFeatures::GC
             | WasmFeatures::GC_TYPES
+            | WasmFeatures::COMPACT_IMPORTS
             | WasmFeatures::CUSTOM_PAGE_SIZES
             | WasmFeatures::EXTENDED_CONST
             | WasmFeatures::EXCEPTIONS;

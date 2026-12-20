@@ -112,6 +112,7 @@ impl PartialOrd for Type {
 #[derive(Debug, Clone)]
 pub enum Compound {
     Primitive(Type),
+    Vector { lane_bits: usize, lanes: usize },
     Struct(Vec<Field>),
     Enum(Enum),
     // TODO(mbm): intern name identifier
@@ -292,8 +293,14 @@ impl Compound {
             ModelType::Int => Self::Primitive(Type::Int),
             ModelType::Bool => Self::Primitive(Type::Bool),
             ModelType::Unit => Self::Primitive(Type::Unit),
-            ModelType::BitVec(None) => Self::Primitive(Type::BitVector(Width::Unknown)),
+            ModelType::BitVec(None) | ModelType::BitVecOneOf(_) => {
+                Self::Primitive(Type::BitVector(Width::Unknown))
+            }
             ModelType::BitVec(Some(bits)) => Self::Primitive(Type::BitVector(Width::Bits(*bits))),
+            ModelType::BitVecLanes { lane_bits, lanes } => Self::Vector {
+                lane_bits: *lane_bits,
+                lanes: *lanes,
+            },
             ModelType::Struct(fields) => Self::Struct(
                 fields
                     .iter()
@@ -332,7 +339,7 @@ impl Compound {
     pub fn named_from_isle(ty: &sema::Type, tyenv: &TypeEnv) -> Self {
         match ty {
             sema::Type::Builtin(BuiltinType::Bool) => Self::Primitive(Type::Bool),
-            sema::Type::Builtin(b) => Self::Primitive(Type::BitVector(Width::Bits(b.to_usize()))),
+            sema::Type::Builtin(b) => Self::Named(Ident(b.name().to_string(), Pos::default())),
             _ => Self::Named(Ident(
                 ty.name(tyenv).to_string(),
                 ty.pos().expect("expected position"),
@@ -343,6 +350,14 @@ impl Compound {
     pub fn as_primitive(&self) -> Option<&Type> {
         match self {
             Compound::Primitive(ty) => Some(ty),
+            _ => None,
+        }
+    }
+
+    /// Total width and lane count, if this is a vector.
+    pub fn as_vector(&self) -> Option<(usize, usize)> {
+        match self {
+            Compound::Vector { lane_bits, lanes } => Some((lane_bits * lanes, *lanes)),
             _ => None,
         }
     }
@@ -360,7 +375,7 @@ impl Compound {
         F: FnMut(&Ident) -> Result<Compound>,
     {
         match self {
-            Compound::Primitive(_) => Ok(self.clone()),
+            Compound::Primitive(_) | Compound::Vector { .. } => Ok(self.clone()),
             Compound::Struct(fields) => Ok(Compound::Struct(
                 fields
                     .iter()
@@ -381,6 +396,7 @@ impl std::fmt::Display for Compound {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Compound::Primitive(ty) => ty.fmt(f),
+            Compound::Vector { lane_bits, lanes } => write!(f, "bv {lane_bits}x{lanes}"),
             Compound::Struct(fields) => write!(
                 f,
                 "{{{fields}}}",

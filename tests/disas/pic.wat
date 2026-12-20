@@ -48,14 +48,14 @@
   )
 )
 ;; function u0:0(i64 vmctx, i64) -> i32 tail {
-;;     region0 = 112 ""
-;;     region1 = 90 ""
+;;     region0 = 123 ""
+;;     region1 = 25 ""
 ;;     region2 = 215 ""
-;;     region3 = 193 ""
-;;     region4 = 234 ""
+;;     region3 = 105 ""
+;;     region4 = 171 ""
 ;;     gv0 = vmctx
 ;;     gv1 = load.i64 notrap aligned readonly can_move region0 gv0+8
-;;     gv2 = load.i64 notrap aligned region1 gv1+24
+;;     gv2 = load.i64 notrap aligned region1 gv1+16
 ;;     stack_limit = gv2
 ;;
 ;;                                 block0(v0: i64, v1: i64):
@@ -70,17 +70,17 @@
 ;; }
 ;;
 ;; function u0:1(i64 vmctx, i64, i32) -> i32 tail {
-;;     region0 = 112 ""
-;;     region1 = 90 ""
-;;     region2 = 85 ""
+;;     region0 = 123 ""
+;;     region1 = 25 ""
+;;     region2 = 250 ""
 ;;     region3 = 215 ""
-;;     region4 = 193 ""
-;;     region5 = 234 ""
-;;     region6 = 30 ""
-;;     region7 = 0 ""
+;;     region4 = 105 ""
+;;     region5 = 171 ""
+;;     region6 = 42 ""
+;;     region7 = 174 ""
 ;;     gv0 = vmctx
 ;;     gv1 = load.i64 notrap aligned readonly can_move region0 gv0+8
-;;     gv2 = load.i64 notrap aligned region1 gv1+24
+;;     gv2 = load.i64 notrap aligned region1 gv1+16
 ;;     sig0 = (i64 vmctx, i64, i32) tail
 ;;     stack_limit = gv2
 ;;

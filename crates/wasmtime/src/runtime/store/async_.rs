@@ -4,8 +4,8 @@ use crate::fiber::{self};
 use crate::prelude::*;
 #[cfg(feature = "gc")]
 use crate::runtime::vm::VMStore;
-use crate::store::{Asyncness, ResourceLimiterInner, StoreInner, StoreOpaque};
-use crate::{Store, StoreContextMut, UpdateDeadline};
+use crate::store::{AsContextMut, Asyncness, ResourceLimiterInner, StoreInner, StoreOpaque};
+use crate::{Store, StoreContextMut};
 
 /// An object that can take callbacks when the runtime enters or exits hostcalls.
 #[cfg(feature = "call-hook")]
@@ -13,7 +13,7 @@ use crate::{Store, StoreContextMut, UpdateDeadline};
 pub trait CallHookHandler<T>: Send {
     /// A callback to run when wasmtime is about to enter a host call, or when about to
     /// exit the hostcall.
-    async fn handle_call_event(&self, t: StoreContextMut<'_, T>, ch: CallHook) -> Result<()>;
+    async fn handle_call_event(&self, t: crate::StoreHookState<'_, T>, ch: CallHook) -> Result<()>;
 }
 
 impl<T> Store<T> {
@@ -82,9 +82,21 @@ impl<T> Store<T> {
     /// After this function returns a trap, it may be called for subsequent
     /// returns to host or wasm code as the trap propagates to the root call.
     ///
+    /// If the future of an async call into WebAssembly, such as
+    /// [`Func::call_async`](crate::Func::call_async), is dropped before it
+    /// completes, the call is cancelled and no further user code runs for it,
+    /// including this hook. The [`CallHook::ReturningFromHost`] and
+    /// [`CallHook::ReturningFromWasm`] events that would otherwise match
+    /// earlier [`CallHook::CallingHost`] and [`CallHook::CallingWasm`] events
+    /// are not delivered for a cancelled call. Embedders that track state
+    /// across these events should reset it when they drop such a future.
+    ///
     /// [`Trap`]: crate::Trap
     #[cfg(feature = "call-hook")]
     pub fn call_hook_async(&mut self, hook: impl CallHookHandler<T> + Send + Sync + 'static) {
+        // Call hooks may change the store as Wasm is entered and exited, at
+        // points that the trace does not represent.
+        self.inner.rr.poison("installing a call hook");
         self.inner.call_hook = Some(crate::store::CallHookInner::Async(Box::new(hook)));
         self.inner.set_async_required(Asyncness::Yes);
     }
@@ -102,6 +114,16 @@ impl<T> Store<T> {
         T: Send,
     {
         StoreContextMut(&mut self.inner).gc_async(why).await
+    }
+
+    /// Manually grow the GC heap by at least `bytes` bytes.
+    ///
+    /// For more information, see the documentation of [`Store::gc_heap_grow`].
+    #[cfg(feature = "gc")]
+    pub async fn gc_heap_grow_async(&mut self, bytes: u64) -> Result<()> {
+        StoreContextMut(&mut self.inner)
+            .gc_heap_grow_async(bytes)
+            .await
     }
 
     /// Configures epoch-deadline expiration to yield to the async
@@ -131,9 +153,42 @@ impl<T> Store<T> {
     pub fn epoch_deadline_async_yield_and_update(&mut self, delta: u64) {
         self.inner.epoch_deadline_async_yield_and_update(delta);
     }
+
+    /// Sets the maximum number of simultaneously-live fibers permitted in this
+    /// store.
+    ///
+    /// Async entrypoints in Wasmtime, such as [`Func::call_async`] will
+    /// allocate fibers to execute WebAssembly code on. Fibers are additionally
+    /// used for implementing component model async-related primitives. Fibers
+    /// represent an allocated chunk of the host process's virtual address space
+    /// for use as a temporary native stack. Due to the cost of a fiber
+    /// allocation they're limited by default per-store with the ability for
+    /// embedders to tune limits as desired.
+    ///
+    /// Attempts to exceed this limit will be met with an immediate error. For
+    /// example [`Func::call_async`] will return an error when this limit is
+    /// reached.
+    ///
+    /// The limit counts live fibers, so a fiber returns budget once it
+    /// completes. Lowering it below the current live count does not affect
+    /// existing fibers, only blocks new ones until the count falls back under
+    /// it. A limit of 0 makes every async entry point fail.
+    ///
+    /// The default value for this is 64 fibers.
+    ///
+    /// [`Engine`]: crate::Engine
+    /// [`Func::call_async`]: crate::Func::call_async
+    pub fn set_max_fibers(&mut self, limit: u32) {
+        self.as_context_mut().set_max_fibers(limit)
+    }
 }
 
 impl<'a, T> StoreContextMut<'a, T> {
+    /// See [`Store::set_max_fibers`].
+    pub fn set_max_fibers(&mut self, limit: u32) {
+        self.0.async_state.max_fibers = limit;
+    }
+
     /// Perform garbage collection of `ExternRef`s.
     ///
     /// Same as [`Store::gc`].
@@ -156,6 +211,17 @@ impl<'a, T> StoreContextMut<'a, T> {
         Ok(())
     }
 
+    /// Manually grow the GC heap by at least `bytes` bytes.
+    ///
+    /// For more information, see the documentation of [`Store::gc_heap_grow`].
+    #[cfg(feature = "gc")]
+    pub async fn gc_heap_grow_async(&mut self, bytes: u64) -> Result<()> {
+        let (mut limiter, store) = self.0.resource_limiter_and_store_opaque();
+        store
+            .grow_gc_heap(limiter.as_mut(), bytes, crate::store::Asyncness::Yes)
+            .await
+    }
+
     /// Configures epoch-deadline expiration to yield to the async
     /// caller and the update the deadline.
     ///
@@ -174,21 +240,26 @@ impl<T> StoreInner<T> {
         // changes and a yield is required.
         self.set_async_required(Asyncness::Yes);
 
-        self.epoch_deadline_behavior =
-            Some(Box::new(move |_store| Ok(UpdateDeadline::Yield(delta))));
+        self.epoch_deadline_behavior = super::EpochDeadlineBehavior::YieldAndUpdate(delta);
     }
 }
 
 #[doc(hidden)]
 impl StoreOpaque {
     pub(crate) fn allocate_fiber_stack(&mut self) -> Result<wasmtime_fiber::FiberStack> {
-        if let Some(stack) = self.async_state.last_fiber_stack().take() {
-            return Ok(stack);
+        if self.async_state.live_fibers >= self.async_state.max_fibers {
+            bail!("store limit of fibers has been reached");
         }
-        self.engine().allocator().allocate_fiber_stack()
+        let stack = match self.async_state.last_fiber_stack().take() {
+            Some(stack) => stack,
+            None => self.engine().allocator().allocate_fiber_stack()?,
+        };
+        self.async_state.live_fibers += 1;
+        Ok(stack)
     }
 
     pub(crate) fn deallocate_fiber_stack(&mut self, stack: wasmtime_fiber::FiberStack) {
+        self.async_state.live_fibers -= 1;
         self.flush_fiber_stack();
         *self.async_state.last_fiber_stack() = Some(stack);
     }

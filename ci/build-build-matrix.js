@@ -2,9 +2,10 @@
 // done if CI decides to do a release build.
 //
 // This is a separate script primarily to write out all the release
-// targets/platforms once and then duplicate them all with a "min" build.
+// targets/platforms once and then optionally duplicate those with a "min" build
+// if configured to do so.
 
-const ubuntu = 'ubuntu-24.04';
+const ubuntu = 'ubuntu-26.04';
 const windows = 'windows-2025';
 const macos = 'macos-15';
 
@@ -18,12 +19,15 @@ const array = [
     // The Rust target that will be used for the build.
     "target": "x86_64-unknown-linux-gnu",
     "env": { "DOCKER_IMAGE": "./ci/docker/x86_64-linux/Dockerfile" },
+    // Whether or not to additionally produce a "min" build for this target.
+    "min": true,
   },
   {
     "build": "aarch64-linux",
     "os": ubuntu,
     "target": "aarch64-unknown-linux-gnu",
     "env": { "DOCKER_IMAGE": "./ci/docker/aarch64-linux/Dockerfile" },
+    "min": true,
   },
   {
     "build": "s390x-linux",
@@ -44,12 +48,6 @@ const array = [
     // On OSX all we need to do is configure our deployment target as old as
     // possible. For now 10.12 is the limit.
     "env": { "MACOSX_DEPLOYMENT_TARGET": "10.12" },
-    // Similar to https://github.com/bytecodealliance/wasmtime/pull/12245, we
-    // need to avoid a rustc bug that results in linker errors depending on the
-    // order and division of code into CGUs. This is fixed on beta but not
-    // stable yet. Once Rust 1.94 is released this configuration option can be
-    // deleted to use stable by default.
-    "rust": "beta-2026-01-20",
   },
   {
     "build": "aarch64-macos",
@@ -88,13 +86,19 @@ const array = [
     "build": "x86_64-musl",
     "os": ubuntu,
     "target": "x86_64-unknown-linux-musl",
-    "env": { "DOCKER_IMAGE": "./ci/docker/x86_64-musl/Dockerfile" },
+    "env": {
+      "DOCKER_IMAGE": "./ci/docker/x86_64-musl/Dockerfile",
+      "RUSTFLAGS": "-Alinker-messages",
+    },
   },
   {
     "build": "aarch64-musl",
     "os": ubuntu,
     "target": "aarch64-unknown-linux-musl",
-    "env": { "DOCKER_IMAGE": "./ci/docker/aarch64-musl/Dockerfile" },
+    "env": {
+      "DOCKER_IMAGE": "./ci/docker/aarch64-musl/Dockerfile",
+      "RUSTFLAGS": "-Alinker-messages",
+    },
   },
   {
     "build": "aarch64-windows",
@@ -130,8 +134,11 @@ for (let build of array) {
     build.rust = 'default';
   builds.push(JSON.parse(JSON.stringify(build)));
 
-  // Next generate a "min" build and add it to the builds list. Min builds
-  // require Nightly rust due to some nightly build options that are configured.
+  // Next, if requested, generate a "min" build and add it to the builds list.
+  // Min builds require Nightly rust due to some nightly build options that are
+  // configured.
+  if (!build.min)
+    continue;
   build.build += '-min';
   build.rust = 'wasmtime-ci-pinned-nightly';
   builds.push(build);

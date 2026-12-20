@@ -12,6 +12,7 @@
 #![cfg_attr(docsrs, feature(doc_cfg))]
 #![doc(test(attr(deny(warnings))))]
 #![doc(test(attr(allow(dead_code, unused_variables, unused_mut))))]
+#![warn(clippy::cast_possible_truncation)]
 
 extern crate alloc as std_alloc;
 
@@ -19,6 +20,7 @@ extern crate alloc as std_alloc;
 extern crate std;
 
 pub mod alloc;
+pub mod array;
 pub mod error;
 pub mod math;
 pub mod mpk;

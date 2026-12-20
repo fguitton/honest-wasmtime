@@ -22,10 +22,10 @@
 ;;       jne     0x70
 ;;   22: movq    %rbp, %rcx
 ;;       movq    8(%rsi), %rax
-;;       movq    %rcx, 0x30(%rax)
+;;       movq    %rcx, 0x28(%rax)
 ;;       movq    %rbp, %rcx
 ;;       movq    8(%rcx), %rcx
-;;       movq    %rcx, 0x38(%rax)
+;;       movq    %rcx, 0x30(%rax)
 ;;       movq    8(%rdi), %r8
 ;;       leaq    (%rsp), %rdx
 ;;       xorq    %rcx, %rcx
@@ -39,7 +39,7 @@
 ;;       popq    %rbp
 ;;       retq
 ;;   5e: movq    0x10(%rbx), %rax
-;;   62: movq    0x148(%rax), %rax
+;;   62: movq    0x140(%rax), %rax
 ;;   69: movq    %rbx, %rdi
 ;;   6c: callq   *%rax
 ;;   6e: ud2

@@ -131,6 +131,9 @@ pub struct Instantiation {
     pub term: Ident,
     pub form: Option<Ident>,
     pub signatures: Vec<Signature>,
+    /// An untagged instantiation always applies; a tagged one contributes its
+    /// signatures only when the run does not exclude the tag.
+    pub tags: Vec<Ident>,
     pub pos: Pos,
 }
 
@@ -176,6 +179,17 @@ pub enum AttrKind {
 
     /// Tag allows for categorizing terms and rules.
     Tag(Ident),
+}
+
+/// How a lane map combines the body's results over the lanes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Lanes {
+    /// `lanemap`: concatenate, lane 0 in the low bits.
+    Map,
+    /// `all_lanes`: conjoin booleans.
+    All,
+    /// `any_lanes`: disjoin booleans.
+    Any,
 }
 
 /// An expression used to specify term semantics, similar to SMT-LIB syntax.
@@ -245,6 +259,14 @@ pub enum SpecExpr {
         body: Box<SpecExpr>,
         pos: Pos,
     },
+    /// Map the body over the lanes of bit-vectors: each binder names one lane
+    /// of its bit-vector, shadowing any outer variable of that name.
+    LaneMap {
+        binders: Vec<(Ident, SpecExpr)>,
+        body: Box<SpecExpr>,
+        reduce: Lanes,
+        pos: Pos,
+    },
     /// Inline macro definition, or lambda.
     Macro {
         /// Parameter names.
@@ -293,6 +315,7 @@ impl SpecExpr {
             | &Self::Match { pos, .. }
             | &Self::Let { pos, .. }
             | &Self::With { pos, .. }
+            | &Self::LaneMap { pos, .. }
             | &Self::Macro { pos, .. }
             | &Self::Expand { pos, .. }
             | &Self::Pair { pos, .. }
@@ -410,6 +433,7 @@ pub enum SpecOp {
     FPToUBV,
     FPToSBV,
     WidthOf,
+    LanesOf,
 
     // Control operations
     If,
@@ -489,6 +513,11 @@ pub enum ModelType {
     Unit,
     /// SMT-LIB bitvector, but with a potentially-polymorphic width
     BitVec(Option<usize>),
+    /// SMT-LIB bitvector whose width is one of the given widths.
+    BitVecOneOf(Vec<usize>),
+    /// Bitvector of `lanes` lanes of `lane_bits` bits each, lowered to an SMT-LIB
+    /// bivector of size `lanes` x `lane_bits`.
+    BitVecLanes { lane_bits: usize, lanes: usize },
     /// Structured type.
     Struct(Vec<ModelField>),
     /// Same model as the named type.

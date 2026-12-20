@@ -133,7 +133,7 @@ impl ABIMachineSpec for Riscv64MachineDeps {
             }
 
             // Find regclass(es) of the register(s) used to store a value of this type.
-            let (rcs, reg_tys) = Inst::rc_for_type(param.value_type)?;
+            let (rcs, reg_tys) = Inst::rc_for_type(&param.value_type)?;
             let mut slots = ABIArgSlotVec::new();
             for (rc, reg_ty) in rcs.iter().zip(reg_tys.iter()) {
                 let next_reg = if (next_x_reg <= x_end) && *rc == RegClass::Int {
@@ -250,15 +250,16 @@ impl ABIMachineSpec for Riscv64MachineDeps {
     fn get_ext_mode(
         _call_conv: isa::CallConv,
         specified: ir::ArgumentExtension,
+        _location: ABIArgLocation,
     ) -> ir::ArgumentExtension {
         specified
     }
 
-    fn gen_args(args: Vec<ArgPair>) -> Inst {
+    fn gen_args(args: Box<[ArgPair]>) -> Inst {
         Inst::Args { args }
     }
 
-    fn gen_rets(rets: Vec<RetPair>) -> Inst {
+    fn gen_rets(rets: Box<[RetPair]>) -> Inst {
         Inst::Rets { rets }
     }
 
@@ -468,6 +469,22 @@ impl ABIMachineSpec for Riscv64MachineDeps {
         let mut insts = SmallVec::new();
         let setup_frame = frame_layout.setup_area_size > 0;
 
+        if flags.unwind_info() && setup_frame {
+            // The *unwind* frame (but not the actual frame) starts at the
+            // clobbers, just below the saved FP/LR pair.
+            //
+            // This is emitted before the incoming argument area is resized
+            // below so that the CFA is defined in terms of FP while the saved
+            // FP/LR pair is being moved: FP keeps pointing at the original pair
+            // until it has been copied, and then points at the new copy.
+            insts.push(Inst::Unwind {
+                inst: UnwindInst::DefineNewFrame {
+                    offset_downward_to_clobbers: frame_layout.clobber_size,
+                    offset_upward_to_caller_sp: frame_layout.setup_area_size,
+                },
+            });
+        }
+
         let incoming_args_diff = frame_layout.tail_args_size - frame_layout.incoming_args_size;
         if incoming_args_diff > 0 {
             // Decrement SP by the amount of additional incoming argument space we need
@@ -482,33 +499,33 @@ impl ABIMachineSpec for Riscv64MachineDeps {
                     I64,
                     MemFlagsData::trusted(),
                 ));
+                // Copy the saved frame pointer down. This uses a temporary
+                // rather than FP itself so that FP keeps pointing at a valid
+                // frame record until the copy is complete.
                 insts.push(Inst::gen_load(
-                    writable_fp_reg(),
+                    writable_spilltmp_reg(),
                     AMode::SPOffset(i64::from(incoming_args_diff)),
                     I64,
                     MemFlagsData::trusted(),
                 ));
                 insts.push(Inst::gen_store(
                     AMode::SPOffset(0),
-                    fp_reg(),
+                    spilltmp_reg(),
                     I64,
                     MemFlagsData::trusted(),
                 ));
 
-                // Finally, sync the frame pointer with SP
+                // Finally, sync the frame pointer with SP and update the
+                // unwind rules to point to the relocated frame record.
                 insts.push(Inst::gen_move(writable_fp_reg(), stack_reg(), I64));
+                if flags.unwind_info() {
+                    insts.push(Inst::Unwind {
+                        inst: UnwindInst::FrameRecordMoved {
+                            size: incoming_args_diff,
+                        },
+                    });
+                }
             }
-        }
-
-        if flags.unwind_info() && setup_frame {
-            // The *unwind* frame (but not the actual frame) starts at the
-            // clobbers, just below the saved FP/LR pair.
-            insts.push(Inst::Unwind {
-                inst: UnwindInst::DefineNewFrame {
-                    offset_downward_to_clobbers: frame_layout.clobber_size,
-                    offset_upward_to_caller_sp: frame_layout.setup_area_size,
-                },
-            });
         }
 
         // Adjust the stack pointer downward for clobbers, the function fixed
@@ -722,7 +739,7 @@ impl ABIMachineSpec for Riscv64MachineDeps {
 
     fn gen_inline_probestack(
         insts: &mut SmallInstVec<Self::I>,
-        _call_conv: isa::CallConv,
+        call_conv: isa::CallConv,
         frame_size: u32,
         guard_size: u32,
     ) {
@@ -734,6 +751,16 @@ impl ABIMachineSpec for Riscv64MachineDeps {
         let probe_count = frame_size / guard_size;
         if probe_count == 0 {
             // No probe necessary
+            return;
+        }
+
+        // Probes run before any registers are saved, and a `preserve_all`
+        // function must not clobber any register. The probe loop needs both
+        // non-allocatable spill temporaries in addition to `tmp`, so always
+        // use the unrolled probes, which only need `tmp`, and use the second
+        // spill temporary for it (the first is used to restore SP).
+        if call_conv == isa::CallConv::PreserveAll {
+            Self::gen_probestack_unroll(insts, writable_spilltmp_reg2(), guard_size, probe_count);
             return;
         }
 

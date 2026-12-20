@@ -27,9 +27,9 @@ use wasmtime_environ::component::{
 ///
 /// This type implements both the Rust `PartialEq` and `Eq` traits. This type
 /// additionally contains values which are not necessarily easily equated,
-/// however, such as floats (`Float32` and `Float64`) and resources. Equality
-/// does require that two values have the same type, and then these cases are
-/// handled as:
+/// however, such as floats (`Float32` and `Float64`), resources, and maps.
+/// Equality does require that two values have the same type, and then these
+/// cases are handled as:
 ///
 /// * Floats are tested if they are "semantically the same" meaning all NaN
 ///   values are equal to all other NaN values. Additionally zero values must be
@@ -44,6 +44,9 @@ use wasmtime_environ::component::{
 ///   two different heap allocations of `Box<u32>` can be equal in normal Rust
 ///   if they contain the same value, but will never be considered equal when
 ///   compared as `Val::Resource`s).
+///
+/// * Maps are compared entry-by-entry in order, so the same logical map with
+///   entries in a different order, or with duplicate keys, compares unequal.
 ///
 /// In general if a strict guarantee about equality is required here it's
 /// recommended to "build your own" as this equality intended for fuzzing
@@ -62,6 +65,16 @@ use wasmtime_environ::component::{
 /// `Val` are type-checked against what's required by the component itself.
 ///
 /// [`Func::call`]: crate::component::Func::call
+///
+/// # Ownership and handles
+///
+/// This type can contain handles to resources owned within a store, such as the
+/// `Resource`, `Future`, and `Stream` variants. For all of these variants it's
+/// required that when this `Val` is dropped that the corresponding resource in
+/// the store is additionally dropped, lest the handle is leaked within the
+/// store. This means that if you're receiving `Val`s you will need to be quite
+/// careful when dropping them or letting them go out of scope to handle this
+/// issue if it's applicable to your use case.
 #[derive(Debug, Clone)]
 #[expect(missing_docs, reason = "self-describing variants")]
 pub enum Val {
@@ -80,7 +93,11 @@ pub enum Val {
     String(String),
     List(Vec<Val>),
     /// A map type represented as a list of key-value pairs.
-    /// Duplicate keys are allowed and follow "last value wins" semantics.
+    ///
+    /// Entries are kept exactly as they appear in the canonical ABI list, in
+    /// order and including duplicate keys. Per the component model, the last
+    /// entry for a key is the one that defines its value when the list is
+    /// interpreted as a map.
     Map(Vec<(Val, Val)>),
     Record(Vec<(String, Val)>),
     Tuple(Vec<Val>),
@@ -93,6 +110,7 @@ pub enum Val {
     Future(FutureAny),
     Stream(StreamAny),
     ErrorContext(ErrorContextAny),
+    FixedLengthList(Vec<Val>),
 }
 
 impl Val {
@@ -133,27 +151,19 @@ impl Val {
             }
             InterfaceType::Record(i) => {
                 let fields = &cx.types[i].fields;
-                cx.consume_fuel_array(fields.len(), size_of::<Val>())?;
-                Val::Record(
-                    fields
-                        .iter()
-                        .map(|field| {
-                            let val = Self::lift(cx, field.ty, src)?;
-                            cx.consume_fuel(field.name.len())?;
-                            Ok((field.name.to_string(), val))
-                        })
-                        .collect::<Result<_>>()?,
-                )
+                cx.consume_fuel_array(fields.len(), size_of::<(String, Val)>())?;
+                let fields = fields.iter().map(|field| {
+                    let val = Self::lift(cx, field.ty, src)?;
+                    cx.consume_fuel(field.name.len())?;
+                    Ok((field.name.to_string(), val))
+                });
+                Val::Record(fields.try_collect::<TryVec<_>, Error>()?.into())
             }
             InterfaceType::Tuple(i) => {
                 let types = &cx.types[i].types;
                 cx.consume_fuel_array(types.len(), size_of::<Val>())?;
-                Val::Tuple(
-                    types
-                        .iter()
-                        .map(|ty| Self::lift(cx, *ty, src))
-                        .collect::<Result<_>>()?,
-                )
+                let vals = types.iter().map(|ty| Self::lift(cx, *ty, src));
+                Val::Tuple(vals.try_collect::<TryVec<_>, Error>()?.into())
             }
             InterfaceType::Variant(i) => {
                 let vty = &cx.types[i];
@@ -166,7 +176,7 @@ impl Val {
 
                 let (k, _) = vty.cases.get_index(discriminant as usize).unwrap();
                 cx.consume_fuel(k.len())?;
-                Val::Variant(k.clone(), value)
+                Val::Variant(k.to_string(), value)
             }
             InterfaceType::Enum(i) => {
                 let ety = &cx.types[i];
@@ -179,7 +189,7 @@ impl Val {
 
                 let name = &ety.names[discriminant as usize];
                 cx.consume_fuel(name.len())?;
-                Val::Enum(name.clone())
+                Val::Enum(name.to_string())
             }
             InterfaceType::Option(i) => {
                 let (_discriminant, value) = lift_variant(
@@ -226,7 +236,12 @@ impl Val {
             InterfaceType::ErrorContext(_) => {
                 ErrorContext::linear_lift_from_flat(cx, ty, next(src))?.into_val()
             }
-            InterfaceType::FixedLengthList(_) => todo!(), // FIXME(#12279)
+            InterfaceType::FixedLengthList(i) => {
+                let number_elements = usize::try_from(cx.types[i].size)?;
+                cx.consume_fuel_array(number_elements, size_of::<Val>())?;
+                let vals = (0..number_elements).map(|_| Self::lift(cx, cx.types[i].element, src));
+                Val::FixedLengthList(vals.try_collect::<TryVec<_>, Error>()?.into())
+            }
         })
     }
 
@@ -261,36 +276,30 @@ impl Val {
             InterfaceType::Record(i) => {
                 let mut offset = 0;
                 let fields = cx.types[i].fields.iter();
-                cx.consume_fuel_array(fields.len(), size_of::<Val>())?;
-                Val::Record(
-                    fields
-                        .map(|field| -> Result<(String, Val)> {
-                            cx.consume_fuel(field.name.len())?;
-                            let abi = cx.types.canonical_abi(&field.ty);
-                            let offset = abi.host_next_field_size(&mut offset);
-                            let size = usize::try_from(abi.host_size()).unwrap();
-                            Ok((
-                                field.name.to_string(),
-                                Val::load(cx, field.ty, &bytes[offset..][..size])?,
-                            ))
-                        })
-                        .collect::<Result<_>>()?,
-                )
+                cx.consume_fuel_array(fields.len(), size_of::<(String, Val)>())?;
+                let fields = fields.map(|field| -> Result<(String, Val)> {
+                    cx.consume_fuel(field.name.len())?;
+                    let abi = cx.types.canonical_abi(&field.ty);
+                    let offset = abi.host_next_field_size(&mut offset);
+                    let size = usize::try_from(abi.host_size()).unwrap();
+                    Ok((
+                        field.name.to_string(),
+                        Val::load(cx, field.ty, &bytes[offset..][..size])?,
+                    ))
+                });
+                Val::Record(fields.try_collect::<TryVec<_>, Error>()?.into())
             }
             InterfaceType::Tuple(i) => {
                 let types = cx.types[i].types.iter().copied();
                 cx.consume_fuel_array(types.len(), size_of::<Val>())?;
                 let mut offset = 0;
-                Val::Tuple(
-                    types
-                        .map(|ty| {
-                            let abi = cx.types.canonical_abi(&ty);
-                            let offset = abi.host_next_field_size(&mut offset);
-                            let size = usize::try_from(abi.host_size()).unwrap();
-                            Val::load(cx, ty, &bytes[offset..][..size])
-                        })
-                        .collect::<Result<_>>()?,
-                )
+                let vals = types.map(|ty| {
+                    let abi = cx.types.canonical_abi(&ty);
+                    let offset = abi.host_next_field_size(&mut offset);
+                    let size = usize::try_from(abi.host_size()).unwrap();
+                    Val::load(cx, ty, &bytes[offset..][..size])
+                });
+                Val::Tuple(vals.try_collect::<TryVec<_>, Error>()?.into())
             }
             InterfaceType::Variant(i) => {
                 let ty = &cx.types[i];
@@ -299,7 +308,7 @@ impl Val {
 
                 let (k, _) = ty.cases.get_index(discriminant as usize).unwrap();
                 cx.consume_fuel(k.len())?;
-                Val::Variant(k.clone(), value)
+                Val::Variant(k.to_string(), value)
             }
             InterfaceType::Enum(i) => {
                 let ty = &cx.types[i];
@@ -308,7 +317,7 @@ impl Val {
 
                 let name = &ty.names[discriminant as usize];
                 cx.consume_fuel(name.len())?;
-                Val::Enum(name.clone())
+                Val::Enum(name.to_string())
             }
             InterfaceType::Option(i) => {
                 let ty = &cx.types[i];
@@ -359,7 +368,25 @@ impl Val {
             InterfaceType::ErrorContext(_) => {
                 ErrorContext::linear_lift_from_memory(cx, ty, bytes)?.into_val()
             }
-            InterfaceType::FixedLengthList(_) => todo!(), // FIXME(#12279)
+            InterfaceType::FixedLengthList(i) => {
+                let element_type = cx.types[i].element;
+                let abi = cx.types.canonical_abi(&element_type);
+                let element_size = usize::try_from(abi.host_size())?;
+                let number_elements = usize::try_from(cx.types[i].size)?;
+
+                match number_elements.checked_mul(element_size) {
+                    Some(total_size) if total_size <= bytes.len() => {
+                        cx.consume_fuel_array(number_elements, size_of::<Val>())?;
+                        let vals = (0..number_elements).map(|n| {
+                            // the match already checked that the whole array fits into usize
+                            let offset = element_size.wrapping_mul(n);
+                            Val::load(cx, element_type, &bytes[offset..][..element_size])
+                        });
+                        Val::FixedLengthList(vals.try_collect::<TryVec<_>, Error>()?.into())
+                    }
+                    _ => bail!("fixed length list out of bounds of memory"),
+                }
+            }
         })
     }
 
@@ -456,7 +483,7 @@ impl Val {
                     bail!("expected {} fields, got {}", ty.fields.len(), values.len());
                 }
                 for ((name, value), field) in values.iter().zip(ty.fields.iter()) {
-                    if *name != field.name {
+                    if **name != *field.name {
                         bail!("expected field `{}`, got `{name}`", field.name);
                     }
                     value.lower(cx, field.ty, dst)?;
@@ -518,7 +545,17 @@ impl Val {
                 )
             }
             (InterfaceType::ErrorContext(_), _) => unexpected(ty, self),
-            (InterfaceType::FixedLengthList(_), _) => todo!(), // FIXME(#12279)
+            (InterfaceType::FixedLengthList(ty), Val::FixedLengthList(values)) => {
+                let ty = &cx.types[ty];
+                if ty.size as usize != values.len() {
+                    bail!("expected vec of size {}, got {}", ty.size, values.len());
+                }
+                for value in values {
+                    value.lower(cx, ty.element, dst)?;
+                }
+                Ok(())
+            }
+            (InterfaceType::FixedLengthList(_), _) => unexpected(ty, self),
         }
     }
 
@@ -573,28 +610,14 @@ impl Val {
             (InterfaceType::List(ty), Val::List(values)) => {
                 let ty = &cx.types[ty];
                 let (ptr, len) = lower_list(cx, ty.element, values)?;
-                // FIXME(#4311): needs memory64 handling
-                if cfg!(feature = "component-model-memory64-only") {
-                    *cx.get(offset) = (ptr as u64).to_le_bytes();
-                    *cx.get(offset + 8) = (len as u64).to_le_bytes();
-                } else {
-                    *cx.get(offset) = u32::try_from(ptr).unwrap().to_le_bytes();
-                    *cx.get(offset + 4) = u32::try_from(len).unwrap().to_le_bytes();
-                }
+                super::func::lower_pointer_pair_to_memory(cx, offset, ptr, len);
                 Ok(())
             }
             (InterfaceType::List(_), _) => unexpected(ty, self),
             (InterfaceType::Map(ty_idx), Val::Map(values)) => {
                 let map_ty = &cx.types[ty_idx];
                 let (ptr, len) = lower_map(cx, map_ty, values)?;
-                // FIXME(#4311): needs memory64 handling
-                if cfg!(feature = "component-model-memory64-only") {
-                    *cx.get(offset) = (ptr as u64).to_le_bytes();
-                    *cx.get(offset + 8) = (len as u64).to_le_bytes();
-                } else {
-                    *cx.get(offset) = u32::try_from(ptr).unwrap().to_le_bytes();
-                    *cx.get(offset + 4) = u32::try_from(len).unwrap().to_le_bytes();
-                }
+                super::func::lower_pointer_pair_to_memory(cx, offset, ptr, len);
                 Ok(())
             }
             (InterfaceType::Map(_), _) => unexpected(ty, self),
@@ -605,7 +628,7 @@ impl Val {
                 }
                 let mut offset = offset;
                 for ((name, value), field) in values.iter().zip(ty.fields.iter()) {
-                    if *name != field.name {
+                    if **name != *field.name {
                         bail!("expected field `{}`, got `{name}`", field.name);
                     }
                     value.store(
@@ -691,7 +714,18 @@ impl Val {
                 )
             }
             (InterfaceType::ErrorContext(_), _) => unexpected(ty, self),
-            (InterfaceType::FixedLengthList(_), _) => todo!(), // FIXME(#12279)
+            (InterfaceType::FixedLengthList(ty), Val::FixedLengthList(values)) => {
+                let ty = &cx.types[ty];
+                if ty.size as usize != values.len() {
+                    bail!("expected {} types, got {}", ty.size, values.len());
+                }
+                let elemsize = cx.types.canonical_abi(&ty.element).host_size() as usize;
+                for (n, value) in values.iter().enumerate() {
+                    value.store(cx, ty.element, offset + elemsize * n)?;
+                }
+                Ok(())
+            }
+            (InterfaceType::FixedLengthList(_), _) => unexpected(ty, self),
         }
     }
 
@@ -723,6 +757,7 @@ impl Val {
             Val::Future(_) => "future",
             Val::Stream(_) => "stream",
             Val::ErrorContext(_) => "error-context",
+            Val::FixedLengthList(_) => "list<_, N>",
         }
     }
 
@@ -809,6 +844,8 @@ impl PartialEq for Val {
             (Self::Stream(_), _) => false,
             (Self::ErrorContext(l), Self::ErrorContext(r)) => l == r,
             (Self::ErrorContext(_), _) => false,
+            (Self::FixedLengthList(l), Self::FixedLengthList(r)) => l == r,
+            (Self::FixedLengthList(_), _) => false,
         }
     }
 }
@@ -992,17 +1029,14 @@ fn load_list(cx: &mut LiftContext<'_>, ty: TypeListIndex, ptr: usize, len: usize
         bail!("list pointer is not aligned")
     }
 
-    Ok(Val::List(
-        (0..len)
-            .map(|index| {
-                Val::load(
-                    cx,
-                    elem,
-                    &cx.memory()[ptr + (index * element_size)..][..element_size],
-                )
-            })
-            .collect::<Result<_>>()?,
-    ))
+    let vals = (0..len).map(|index| {
+        Val::load(
+            cx,
+            elem,
+            &cx.memory()[ptr + (index * element_size)..][..element_size],
+        )
+    });
+    Ok(Val::List(vals.try_collect::<TryVec<_>, Error>()?.into()))
 }
 
 fn load_map(cx: &mut LiftContext<'_>, ty: TypeMapIndex, ptr: usize, len: usize) -> Result<Val> {
@@ -1175,15 +1209,17 @@ fn push_flags(
     mut offset: u32,
     mut bits: u32,
 ) -> Result<()> {
+    let capacity = flags.capacity();
     while bits > 0 && usize::try_from(offset).unwrap() < ty.names.len() {
         if bits & 1 != 0 {
             let name = &ty.names[offset as usize];
             cx.consume_fuel(name.len())?;
-            flags.push(name.clone());
+            flags.push(name.to_string());
         }
         bits >>= 1;
         offset += 1;
     }
+    cx.consume_fuel_array(flags.capacity() - capacity, size_of::<String>())?;
     Ok(())
 }
 
@@ -1197,7 +1233,7 @@ fn flags_to_storage(ty: &TypeFlags, flags: &[String]) -> Result<Vec<u32>> {
     for flag in flags {
         let bit = ty
             .names
-            .get_index_of(flag)
+            .get_index_of(flag.as_str())
             .ok_or_else(|| crate::format_err!("unknown flag: `{flag}`"))?;
         storage[bit / 32] |= 1 << (bit % 32);
     }

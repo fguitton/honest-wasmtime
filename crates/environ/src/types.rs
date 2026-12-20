@@ -1791,6 +1791,12 @@ pub enum EntityIndex {
     Tag(TagIndex),
 }
 
+impl TryClone for EntityIndex {
+    fn try_clone(&self) -> Result<Self, OutOfMemory> {
+        Ok(*self)
+    }
+}
+
 impl From<FuncIndex> for EntityIndex {
     fn from(idx: FuncIndex) -> EntityIndex {
         EntityIndex::Function(idx)
@@ -2098,7 +2104,7 @@ impl ConstOp {
     pub fn from_wasmparser(
         env: &dyn TypeConvert,
         op: wasmparser::Operator<'_>,
-        offset: usize,
+        offset: u64,
     ) -> WasmResult<Self> {
         use wasmparser::Operator as O;
         Ok(match op {
@@ -2144,6 +2150,98 @@ impl ConstOp {
                 ));
             }
         })
+    }
+
+    /// Convert a `ConstOp` back to a `wasmparser::Operator`.
+    ///
+    /// `RefNull`'s heap type does not round-trip, so only use this where the
+    /// immediates do not matter, such as looking up an operator's fuel cost.
+    pub fn to_operator(&self) -> wasmparser::Operator<'static> {
+        use wasmparser::{AbstractHeapType, HeapType, Ieee32, Ieee64, Operator, V128};
+        match self {
+            ConstOp::I32Const(value) => Operator::I32Const { value: *value },
+            ConstOp::I64Const(value) => Operator::I64Const { value: *value },
+            ConstOp::F32Const(bits) => Operator::F32Const {
+                value: Ieee32::from(f32::from_bits(*bits)),
+            },
+            ConstOp::F64Const(bits) => Operator::F64Const {
+                value: Ieee64::from(f64::from_bits(*bits)),
+            },
+            ConstOp::V128Const(value) => Operator::V128Const {
+                value: V128::from(*value as i128),
+            },
+            ConstOp::GlobalGet(index) => Operator::GlobalGet {
+                global_index: index.as_u32(),
+            },
+            ConstOp::RefI31 => Operator::RefI31,
+            ConstOp::RefNull(_) => Operator::RefNull {
+                hty: HeapType::Abstract {
+                    shared: false,
+                    ty: AbstractHeapType::Any,
+                },
+            },
+            ConstOp::RefFunc(index) => Operator::RefFunc {
+                function_index: index.as_u32(),
+            },
+            ConstOp::I32Add => Operator::I32Add,
+            ConstOp::I32Sub => Operator::I32Sub,
+            ConstOp::I32Mul => Operator::I32Mul,
+            ConstOp::I64Add => Operator::I64Add,
+            ConstOp::I64Sub => Operator::I64Sub,
+            ConstOp::I64Mul => Operator::I64Mul,
+            ConstOp::StructNew { struct_type_index } => Operator::StructNew {
+                struct_type_index: struct_type_index.as_u32(),
+            },
+            ConstOp::StructNewDefault { struct_type_index } => Operator::StructNewDefault {
+                struct_type_index: struct_type_index.as_u32(),
+            },
+            ConstOp::ArrayNew { array_type_index } => Operator::ArrayNew {
+                array_type_index: array_type_index.as_u32(),
+            },
+            ConstOp::ArrayNewDefault { array_type_index } => Operator::ArrayNewDefault {
+                array_type_index: array_type_index.as_u32(),
+            },
+            ConstOp::ArrayNewFixed {
+                array_type_index,
+                array_size,
+            } => Operator::ArrayNewFixed {
+                array_type_index: array_type_index.as_u32(),
+                array_size: *array_size,
+            },
+            ConstOp::ExternConvertAny => Operator::ExternConvertAny,
+            ConstOp::AnyConvertExtern => Operator::AnyConvertExtern,
+        }
+    }
+
+    /// Returns whether this operator might trap, used to test whether a
+    /// constant expression may trap or not as a whole.
+    pub fn may_trap(&self) -> bool {
+        match self {
+            ConstOp::I32Const(_)
+            | ConstOp::I64Const(_)
+            | ConstOp::F32Const(_)
+            | ConstOp::F64Const(_)
+            | ConstOp::V128Const(_)
+            | ConstOp::GlobalGet(_)
+            | ConstOp::RefI31
+            | ConstOp::RefNull(_)
+            | ConstOp::RefFunc(_)
+            | ConstOp::I32Add
+            | ConstOp::I32Sub
+            | ConstOp::I32Mul
+            | ConstOp::I64Add
+            | ConstOp::I64Sub
+            | ConstOp::I64Mul
+            | ConstOp::ExternConvertAny
+            | ConstOp::AnyConvertExtern => false,
+
+            // GC allocations can trap due to overflow, out of resources, etc.
+            ConstOp::StructNew { .. }
+            | ConstOp::StructNewDefault { .. }
+            | ConstOp::ArrayNew { .. }
+            | ConstOp::ArrayNewDefault { .. }
+            | ConstOp::ArrayNewFixed { .. } => true,
+        }
     }
 }
 
@@ -2511,9 +2609,16 @@ pub trait TypeConvert {
     }
 
     fn convert_sub_type(&self, ty: &wasmparser::SubType) -> WasmResult<WasmSubType> {
+        let supertype = match &ty.supertype_idxs[..] {
+            [] => None,
+            [i] => Some(self.lookup_type_index(i.unpack())),
+            [_, _, ..] => {
+                return Err(wasm_unsupported!("multiple supertypes"));
+            }
+        };
         Ok(WasmSubType {
             is_final: ty.is_final,
-            supertype: ty.supertype_idx.map(|i| self.lookup_type_index(i.unpack())),
+            supertype,
             composite_type: self.convert_composite_type(&ty.composite_type)?,
         })
     }

@@ -11,7 +11,7 @@
 
 ;; ;;;; Rules for `vconst` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 
-(rule (lower (vconst (ty_supported_vec ty) n))
+(rule (lower (vconst (ty_supported_vec_repr ty) n))
   (gen_constant ty (const_to_vconst n)))
 
 ;;;; Rules for `f16const` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
@@ -319,6 +319,64 @@
   (let ((tmp XReg (rv_add x y))
         (_ InstOutput (gen_trapif (cmp_ltu tmp x) tc)))
     tmp))
+
+;;;; Add with carry-in and subtract with borrow-in ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+;; The incoming CLIF boolean is an i8. Ignore its undefined upper bits.
+(decl carry_bit (Value) XReg)
+(rule (carry_bit c) (rv_snez (zext c)))
+
+(decl carry_result (AluOPRRR XReg XReg XReg) XReg)
+(rule (carry_result op x y c) (alu_rrr op (alu_rrr op x y) c))
+
+(decl lower_carry (bool Type AluOPRRR ExtendOp Value Value XReg) InstOutput)
+(rule (lower_carry false _ op _ x y c)
+      (output_pair (carry_result op x y c) (value_regs_invalid)))
+
+;; The sum of two zero-extended narrow inputs and a carry fits in XLEN.
+;; For subtraction, the wide result is negative exactly when a borrow occurred.
+(rule (lower_carry true (fits_in_32 ty) (AluOPRRR.Add) (ExtendOp.Zero) x y c)
+      (let ((r XReg (carry_result (AluOPRRR.Add) (zext x) (zext y) c)))
+        (output_pair r (rv_srli r (imm_from_bits (ty_bits ty))))))
+(rule (lower_carry true (fits_in_32 _) (AluOPRRR.Sub) (ExtendOp.Zero) x y b)
+      (let ((r XReg (carry_result (AluOPRRR.Sub) (zext x) (zext y) b)))
+        (output_pair r (rv_slt r (zero_reg)))))
+
+;; At XLEN either step can produce carry or borrow.
+(rule 1 (lower_carry true $I64 (AluOPRRR.Add) (ExtendOp.Zero) x y c)
+      (let ((sum XReg (rv_add x y))
+            (r XReg (rv_add sum c)))
+        (output_pair r (rv_or (rv_sltu sum x) (rv_sltu r sum)))))
+(rule 1 (lower_carry true $I64 (AluOPRRR.Sub) (ExtendOp.Zero) x y b)
+      (let ((diff XReg (rv_sub x y))
+            (r XReg (rv_sub diff b)))
+        (output_pair r (rv_or (rv_sltu x y) (rv_sltu diff b)))))
+
+;; Signed overflow is determined by the input signs and the final result sign,
+;; even when carry-in cancels overflow in the intermediate sum or difference.
+(decl carry_sign_bit (Type XReg) XReg)
+(rule 1 (carry_sign_bit $I64 bits) (rv_srli bits (imm12_const 63)))
+(rule (carry_sign_bit (fits_in_32 ty) bits)
+      (rv_andi (rv_srli bits (imm_from_bits (ty_shift_mask ty))) (imm12_const 1)))
+
+(decl signed_overflow_bit (Type AluOPRRR XReg XReg XReg) XReg)
+(rule (signed_overflow_bit ty (AluOPRRR.Add) x y r)
+      (carry_sign_bit ty (rv_and (rv_xor x r) (rv_xor y r))))
+(rule (signed_overflow_bit ty (AluOPRRR.Sub) x y r)
+      (carry_sign_bit ty (rv_and (rv_xor x r) (rv_xor x y))))
+
+(rule (lower_carry true ty op (ExtendOp.Signed) x y c)
+      (let ((r XReg (carry_result op x y c)))
+        (output_pair r (signed_overflow_bit ty op x y r))))
+
+(rule (lower i @ (uadd_overflow_cin (fits_in_64 ty) x y c))
+      (lower_carry (second_result_used i) ty (AluOPRRR.Add) (ExtendOp.Zero) x y (carry_bit c)))
+(rule (lower i @ (sadd_overflow_cin (fits_in_64 ty) x y c))
+      (lower_carry (second_result_used i) ty (AluOPRRR.Add) (ExtendOp.Signed) x y (carry_bit c)))
+(rule (lower i @ (usub_overflow_bin (fits_in_64 ty) x y b))
+      (lower_carry (second_result_used i) ty (AluOPRRR.Sub) (ExtendOp.Zero) x y (carry_bit b)))
+(rule (lower i @ (ssub_overflow_bin (fits_in_64 ty) x y b))
+      (lower_carry (second_result_used i) ty (AluOPRRR.Sub) (ExtendOp.Signed) x y (carry_bit b)))
 
 ;;;; Rules for uadd_overflow ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 
@@ -766,11 +824,11 @@
     (value_regs low high)))
 
 ;; Zvbb: band(x, bnot(y)) -> vandn.vv
-(rule 18 (lower (band (ty_supported_vec ty) x (bnot _ y)))
+(rule 18 (lower (band (ty_supported_vec_repr ty) x (bnot _ y)))
   (if-let true (has_zvbb))
   (rv_vandn_vv x y (unmasked) ty))
 
-(rule 19 (lower (band (ty_supported_vec ty) (bnot _ y) x))
+(rule 19 (lower (band (ty_supported_vec_repr ty) (bnot _ y) x))
   (if-let true (has_zvbb))
   (rv_vandn_vv x y (unmasked) ty))
 
@@ -784,7 +842,7 @@
   (if (ty_vector_not_float ty))
   (rv_vandn_vx x y (unmasked) ty))
 
-(rule 9 (lower (band (ty_supported_vec ty) x y))
+(rule 9 (lower (band (ty_supported_vec_repr ty) x y))
   (rv_vand_vv x y (unmasked) ty))
 
 (rule 10 (lower (band (ty_supported_vec ty) x (splat _ y)))
@@ -795,11 +853,11 @@
   (if (ty_vector_not_float ty))
   (rv_vand_vx y x (unmasked) ty))
 
-(rule 12 (lower (band (ty_supported_vec ty) x y))
+(rule 12 (lower (band (ty_supported_vec_repr ty) x y))
   (if-let y_imm (replicated_imm5 y))
   (rv_vand_vi x y_imm (unmasked) ty))
 
-(rule 13 (lower (band (ty_supported_vec ty) x y))
+(rule 13 (lower (band (ty_supported_vec_repr ty) x y))
   (if-let x_imm (replicated_imm5 x))
   (rv_vand_vi y x_imm (unmasked) ty))
 
@@ -919,7 +977,7 @@
         (high XReg (rv_orn (value_regs_get x 1) (value_regs_get y 1))))
     (value_regs low high)))
 
-(rule 9 (lower (bor (ty_supported_vec ty) x y))
+(rule 9 (lower (bor (ty_supported_vec_repr ty) x y))
   (rv_vor_vv x y (unmasked) ty))
 
 (rule 10 (lower (bor (ty_supported_vec ty) x (splat _ y)))
@@ -930,11 +988,11 @@
   (if (ty_vector_not_float ty))
   (rv_vor_vx y x (unmasked) ty))
 
-(rule 12 (lower (bor (ty_supported_vec ty) x y))
+(rule 12 (lower (bor (ty_supported_vec_repr ty) x y))
   (if-let y_imm (replicated_imm5 y))
   (rv_vor_vi x y_imm (unmasked) ty))
 
-(rule 13 (lower (bor (ty_supported_vec ty) x y))
+(rule 13 (lower (bor (ty_supported_vec_repr ty) x y))
   (if-let x_imm (replicated_imm5 x))
   (rv_vor_vi y x_imm (unmasked) ty))
 
@@ -983,7 +1041,7 @@
 (rule 4 (lower (bxor (ty_supported_float_size ty) x y))
   (lower_float_binary (AluOPRRR.Xor) x y ty))
 
-(rule 5 (lower (bxor (ty_supported_vec ty) x y))
+(rule 5 (lower (bxor (ty_supported_vec_repr ty) x y))
   (rv_vxor_vv x y (unmasked) ty))
 
 (rule 6 (lower (bxor (ty_supported_vec ty) x (splat _ y)))
@@ -994,11 +1052,11 @@
   (if (ty_vector_not_float ty))
   (rv_vxor_vx y x (unmasked) ty))
 
-(rule 8 (lower (bxor (ty_supported_vec ty) x y))
+(rule 8 (lower (bxor (ty_supported_vec_repr ty) x y))
   (if-let y_imm (replicated_imm5 y))
   (rv_vxor_vi x y_imm (unmasked) ty))
 
-(rule 9 (lower (bxor (ty_supported_vec ty) x y))
+(rule 9 (lower (bxor (ty_supported_vec_repr ty) x y))
   (if-let x_imm (replicated_imm5 x))
   (rv_vxor_vi y x_imm (unmasked) ty))
 
@@ -1043,7 +1101,7 @@
     (rv_not (value_regs_get x 0))
     (rv_not (value_regs_get x 1))))
 
-(rule 3 (lower (bnot (ty_supported_vec ty) x))
+(rule 3 (lower (bnot (ty_supported_vec_repr ty) x))
   (rv_vnot_v x (unmasked) ty))
 
 (rule 4 (lower (bnot (ty_int_ref_scalar_64_extract _) (bxor _ x y)))
@@ -1805,7 +1863,16 @@
   (value_regs_get x 0))
 
 ;;;;;  Rules for `fpromote`;;;;;;;;;;;;;;;;;
-(rule (lower (fpromote _ x))
+(rule (lower (fpromote (ty_supported_float_min $F32)
+                       x @ (value_type (ty_supported_float_min $F16))))
+  (rv_fcvtsh x))
+
+(rule (lower (fpromote (ty_supported_float_min $F64)
+                       x @ (value_type (ty_supported_float_min $F16))))
+  (rv_fcvtdh x))
+
+(rule (lower (fpromote (ty_supported_float_min $F64)
+                       x @ (value_type (ty_supported_float_min $F32))))
   (rv_fcvtds x))
 
 ;;;;;  Rules for `fvpromote_low`;;;;;;;;;;;;
@@ -1815,7 +1882,16 @@
   (rv_vfwcvt_f_f_v x (unmasked) (vstate_mf2 half_ty)))
 
 ;;;;;  Rules for `fdemote`;;;;;;;;;;;;;;;;;;
-(rule (lower (fdemote _ x))
+(rule (lower (fdemote (ty_supported_float_min $F16)
+                      x @ (value_type (ty_supported_float_min $F32))))
+  (rv_fcvths (FRM.RNE) x))
+
+(rule (lower (fdemote (ty_supported_float_min $F16)
+                      x @ (value_type (ty_supported_float_min $F64))))
+  (rv_fcvthd (FRM.RNE) x))
+
+(rule (lower (fdemote (ty_supported_float_min $F32)
+                      x @ (value_type (ty_supported_float_min $F64))))
   (rv_fcvtsd (FRM.RNE) x))
 
 ;;;;;  Rules for `fvdemote`;;;;;;;;;;;;;;;;;
@@ -1958,6 +2034,14 @@
   (lower (stack_addr _ ss offset))
   (gen_stack_addr ss offset))
 
+;; An offset too large to fold into the stack slot's address computation is
+;; added separately.
+(rule 1
+  (lower (stack_addr _ ss offset))
+  (if-let large_offset (abi_stackslot_large_offset ss offset))
+  (rv_add (gen_stack_addr ss (i32_to_offset32 0))
+          (imm $I64 (i64_cast_unsigned large_offset))))
+
 ;;;;;  Rules for `select`;;;;;;;;;
 
 ;; Manually matching (iconst 0) here is a bit of a hack. We can't do that as part
@@ -1976,7 +2060,7 @@
 (rule 2 (lower (select (ty_reg_pair _) c x y))
   (gen_select_regs (is_nonzero_cmp c) x y))
 
-(rule 1 (lower (select (ty_supported_vec _) c x y))
+(rule 1 (lower (select (ty_supported_vec_repr _) c x y))
   (gen_select_vreg (is_nonzero_cmp c) x y))
 
 (rule 0 (lower (select (ty_supported_float_size _) c x y))
@@ -2194,7 +2278,7 @@
         (hi XReg (gen_load (amode addr offset_plus_8) (LoadOP.Ld) flags)))
     (value_regs lo hi)))
 
-(rule 2 (lower (load (ty_supported_vec ty) (little_or_native_endian flags) addr offset))
+(rule 2 (lower (load (ty_supported_vec_repr ty) (little_or_native_endian flags) addr offset))
   (let ((eew VecElementWidth (element_width_from_type ty))
         (amode AMode (amode addr offset)))
     (vec_load eew (VecAMode.UnitStride amode) flags (unmasked) ty)))
@@ -2265,7 +2349,7 @@
   (let ((_ InstOutput (rv_store (amode addr offset) (StoreOP.Sd) flags (value_regs_get src 0))))
     (rv_store (amode addr offset_plus_8) (StoreOP.Sd) flags (value_regs_get src 1))))
 
-(rule 2 (lower (store (little_or_native_endian flags) src @ (value_type (ty_supported_vec ty)) addr offset))
+(rule 2 (lower (store (little_or_native_endian flags) src @ (value_type (ty_supported_vec_repr ty)) addr offset))
   (let ((eew VecElementWidth (element_width_from_type ty))
         (amode AMode (amode addr offset)))
     (vec_store eew (VecAMode.UnitStride amode) src flags (unmasked) ty)))
@@ -2448,7 +2532,7 @@
 ;; TODO: could this perhaps be more optimal through inspection of the `fcsr`?
 ;; Unsure whether that needs to be preserved across function calls and/or would
 ;; cause other problems. Also unsure whether it's actually more performant.
-(rule (lower (fcvt_to_uint ity v @ (value_type fty)))
+(rule (lower (fcvt_to_uint (fits_in_64 ity) v @ (value_type fty)))
   (let ((_ InstOutput (gen_trapif (cmp_eqz (rv_feq fty v v)) (TrapCode.BAD_CONVERSION_TO_INTEGER)))
         (min FReg (imm fty (fcvt_umin_bound fty false)))
         (_ InstOutput (gen_trapif (cmp_nez (rv_fle fty v min)) (TrapCode.INTEGER_OVERFLOW)))
@@ -2465,7 +2549,7 @@
 ;;;;;  Rules for `fcvt_to_sint`;;;;;;;;;
 
 ;; NB: see above with `fcvt_to_uint` as this is similar
-(rule (lower (fcvt_to_sint ity v @ (value_type fty)))
+(rule (lower (fcvt_to_sint (fits_in_64 ity) v @ (value_type fty)))
   (let ((_ InstOutput (gen_trapif (cmp_eqz (rv_feq fty v v)) (TrapCode.BAD_CONVERSION_TO_INTEGER)))
         (min FReg (imm fty (fcvt_smin_bound fty ity false)))
         (_ InstOutput (gen_trapif (cmp_nez (rv_fle fty v min)) (TrapCode.INTEGER_OVERFLOW)))
@@ -2481,7 +2565,7 @@
 
 ;;;;;  Rules for `fcvt_to_sint_sat`;;;;;;;;;
 
-(rule 0 (lower (fcvt_to_sint_sat to v @ (value_type (ty_supported_float_full from))))
+(rule 0 (lower (fcvt_to_sint_sat (fits_in_64 to) v @ (value_type (ty_supported_float_full from))))
   (handle_fcvt_to_int_nan from v (lower_fcvt_to_sint_sat from to v)))
 
 ;; Lowers to a `rv_fcvt*` instruction but handles 8/16-bit cases where the
@@ -2524,7 +2608,7 @@
 
 ;;;;;  Rules for `fcvt_to_uint_sat`;;;;;;;;;
 
-(rule 0 (lower (fcvt_to_uint_sat to v @ (value_type (ty_supported_float_full from))))
+(rule 0 (lower (fcvt_to_uint_sat (fits_in_64 to) v @ (value_type (ty_supported_float_full from))))
   (handle_fcvt_to_int_nan from v (lower_fcvt_to_uint_sat from to v)))
 
 ;; Lowers to a `rv_fcvt*` instruction but handles 8/16-bit cases where the
@@ -2607,14 +2691,14 @@
 
 ;; These rules should probably be handled in `gen_bitcast`, but it's convenient to have that return
 ;; a single register, instead of a `ValueRegs`
-(rule 3 (lower (bitcast (ty_reg_pair _) _ v @ (value_type (ty_supported_vec _))))
+(rule 3 (lower (bitcast (ty_reg_pair _) _ v @ (value_type (ty_supported_vec_repr _))))
     (value_regs
       (gen_extractlane $I64X2 v 0)
       (gen_extractlane $I64X2 v 1)))
 
 ;; Move the high half into a vector register, and then use vslide1up to move it up and
 ;; insert the lower half in one instruction.
-(rule 2 (lower (bitcast (ty_supported_vec _) _ v @ (value_type (ty_reg_pair _))))
+(rule 2 (lower (bitcast (ty_supported_vec_repr _) _ v @ (value_type (ty_reg_pair _))))
     (let ((lo XReg (value_regs_get v 0))
           (hi XReg (value_regs_get v 1))
           (vstate VState (vstate_from_type $I64X2))
@@ -2683,6 +2767,12 @@
   (rv_andn y (gen_bmask cmp)))
 (rule 3 (lower (select_spectre_guard (fits_in_64 _) cmp x (i64_from_iconst 0)))
   (rv_and x (gen_bmask cmp)))
+
+(rule 4 (lower (select_spectre_guard (ty_supported_vec ty) cmp x y))
+  (let ((mask XReg (gen_bmask cmp)))
+    (rv_vor_vv (rv_vand_vx x mask (unmasked) ty)
+               (rv_vandn_vx y mask (unmasked) ty)
+               (unmasked) ty)))
 
 ;;;;;  Rules for `bmask`;;;;;;;;;
 (rule
@@ -2970,7 +3060,11 @@
   (rv_vrgather_vv x y (unmasked) ty))
 
 (rule 1 (lower (swizzle (ty_supported_vec ty) x (splat _ y)))
-  (rv_vrgather_vx x y (unmasked) ty))
+  ;; The upper bits of an `i8`/`i16`/`i32` value are not guaranteed to be
+  ;; zero, and `vrgather.vx` uses the full scalar register as the index.
+  ;; Zero-extend the index first so out-of-range upper bits can't change the
+  ;; result.
+  (rv_vrgather_vx x (zext y) (unmasked) ty))
 
 (rule 2 (lower (swizzle (ty_supported_vec ty) x y))
   (if-let y_imm (replicated_uimm5 y))

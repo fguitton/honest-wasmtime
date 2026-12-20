@@ -131,7 +131,7 @@ impl RunCommand {
             };
             self.run.common.debug.debugger = Some("<built-in gdbstub>".into());
             self.run.common.debug.arg.push(addr);
-            Some(gdbstub_component_artifact::GDBSTUB_COMPONENT)
+            Some(gdbstub_component_artifact::gdbstub()?)
         } else {
             None
         };
@@ -388,16 +388,16 @@ impl RunCommand {
         let host = Host::default();
 
         let mut store = Store::new(&engine, host);
+
+        // The `run` subcommand of Wasmtime runs just a single component in its
+        // own process, so we're not worried about resource exhaustion here
+        // really. Increase the default maximum number of fibers to being
+        // limited by system resources instead of whatever `wasmtime`'s default
+        // is.
+        store.set_max_fibers(u32::MAX);
+
         self.populate_with_wasi(&mut linker, &mut store)?;
-
-        store.data_mut().limits = self.run.store_limits();
-        store.limiter(|t| &mut t.limits);
-
-        // If fuel has been configured, we want to add the configured
-        // fuel amount to this store.
-        if let Some(fuel) = self.run.common.wasm.fuel {
-            store.set_fuel(fuel)?;
-        }
+        self.run.configure_store(&mut store, |t| &mut t.limits)?;
 
         Ok((store, linker))
     }
@@ -428,6 +428,7 @@ impl RunCommand {
             .common
             .wasm
             .timeout
+            .map(|t| *t)
             .unwrap_or(std::time::Duration::MAX);
         let result = tokio::time::timeout(dur, async {
             let mut profiled_modules: Vec<(String, Module)> = Vec::new();
@@ -502,10 +503,11 @@ impl RunCommand {
                 }
                 if e.is::<wasmtime::Trap>() {
                     eprintln!("Error: {e:?}");
-                    cfg_if::cfg_if! {
-                        if #[cfg(unix)] {
+                    cfg_select! {
+                        unix => {
                             std::process::exit(rustix::process::EXIT_SIGNALED_SIGABRT);
-                        } else if #[cfg(windows)] {
+                        }
+                        windows => {
                             // https://docs.microsoft.com/en-us/cpp/c-runtime-library/reference/abort?view=vs-2019
                             std::process::exit(3);
                         }
@@ -582,7 +584,7 @@ impl RunCommand {
                 store.set_epoch_deadline(1);
                 let engine = store.engine().clone();
                 thread::spawn(move || {
-                    thread::sleep(timeout);
+                    thread::sleep(*timeout);
                     engine.increment_epoch();
                 });
             }
@@ -600,7 +602,7 @@ impl RunCommand {
         path: &str,
         interval: std::time::Duration,
     ) -> Result<Box<dyn FnOnce(&mut Store<Host>) + Send>> {
-        use wasmtime::{AsContext, GuestProfiler, StoreContext, StoreContextMut, UpdateDeadline};
+        use wasmtime::{AsContext, GuestProfiler, StoreContext, StoreHookState, UpdateDeadline};
 
         let module_name = self.module_and_args[0].to_str().unwrap_or("<main module>");
         store.data_mut().guest_profiler = match main_target {
@@ -620,7 +622,7 @@ impl RunCommand {
         };
 
         fn sample(
-            mut store: StoreContextMut<Host>,
+            mut store: StoreHookState<Host>,
             f: impl FnOnce(&mut GuestProfiler, StoreContext<Host>),
         ) {
             let mut profiler = store.data_mut().guest_profiler.take().unwrap();
@@ -710,7 +712,13 @@ impl RunCommand {
                         main_target.unwrap_core(),
                     )?;
                 }
-                _ => bail!("cannot use `--default-values-unknown-imports` with components"),
+                #[cfg(feature = "component-model")]
+                CliLinker::Component(linker) => {
+                    linker.define_unknown_imports_as_default_values(
+                        &mut *store,
+                        main_target.unwrap_component(),
+                    )?;
+                }
             }
         }
 
@@ -723,16 +731,16 @@ impl RunCommand {
                 let instance = linker
                     .instantiate_async(&mut *store, &module)
                     .await
-                    .with_context(|| {
-                        format!("failed to instantiate {:?}", self.module_and_args[0])
-                    })?;
+                    .with_context(|| format!("failed to instantiate {:?}", self.module_and_args[0]))
+                    .map_err(|e| self.handle_core_dump(&mut *store, e))?;
 
                 // If `_initialize` is present, meaning a reactor, then invoke
                 // the function.
                 if let Some(func) = instance.get_func(&mut *store, "_initialize") {
                     func.typed::<(), ()>(&store)?
                         .call_async(&mut *store, ())
-                        .await?;
+                        .await
+                        .map_err(|e| self.handle_core_dump(&mut *store, e))?;
                 }
 
                 // Look for the specific function provided or otherwise look for
@@ -900,9 +908,7 @@ impl RunCommand {
     #[cfg(feature = "debug")]
     pub(crate) async fn invoke_debugger<
         T: Send + 'static,
-        F: for<'a> FnOnce(
-                &'a mut Store<T>,
-            ) -> Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>>
+        F: FnOnce(&mut Store<T>) -> Pin<Box<dyn Future<Output = Result<()>> + Send + '_>>
             + Send
             + 'static,
     >(
@@ -1118,14 +1124,16 @@ impl RunCommand {
             Some(path) => path,
             None => return err,
         };
-        if !err.is::<wasmtime::Trap>() {
+        let Some(core_dump) = err.downcast_ref::<wasmtime::WasmCoreDump>() else {
             return err;
-        }
+        };
         let source_name = self.module_and_args[0]
             .to_str()
             .unwrap_or_else(|| "unknown");
 
-        if let Err(coredump_err) = write_core_dump(store, &err, &source_name, coredump_path) {
+        if let Err(coredump_err) =
+            super::write_core_dump(store, core_dump, &source_name, coredump_path)
+        {
             eprintln!("warning: coredump failed to generate: {coredump_err}");
             err
         } else {
@@ -1157,12 +1165,8 @@ impl RunCommand {
                         }
                         // If preview2 was explicitly requested, always use it.
                         // Otherwise use it so long as threads are disabled.
-                        //
-                        // Note that for now `p0` is currently
-                        // default-enabled but this may turn into
-                        // default-disabled in the future.
                         (Some(true), _) | (None, Some(false) | None) => {
-                            if self.run.common.wasi.preview0 != Some(false) {
+                            if self.run.common.wasi.preview0 == Some(true) {
                                 wasmtime_wasi::p0::add_to_linker_async(linker, |t| t.wasip1_ctx())?;
                             }
                             wasmtime_wasi::p1::add_to_linker_async(linker, |t| t.wasip1_ctx())?;
@@ -1179,6 +1183,14 @@ impl RunCommand {
         }
 
         if self.run.common.wasi.nn == Some(true) {
+            eprintln!(
+                "\
+warning: Support for wasmtime-wasi-nn will soon be removed from this CLI and \
+maintained in a separate https://github.com/bytecodealliance/wasmtime-wasi-nn \
+repository and for more information see \
+https://github.com/bytecodealliance/wasmtime/issues/14937\
+"
+            );
             #[cfg(not(feature = "wasi-nn"))]
             {
                 bail!("Cannot enable wasi-nn when the binary is not compiled with this feature.");
@@ -1300,6 +1312,11 @@ impl RunCommand {
                 }
                 let http = self.run.wasi_http_ctx()?;
                 store.data_mut().wasi_http = Some(http);
+                // The hooks carry the `--http-outgoing-body-*` limits, so they
+                // have to be taken from the CLI options as well: `Host` is
+                // built with `Host::default()`, which leaves the default hooks
+                // in place.
+                store.data_mut().wasi_http_hooks = self.run.wasi_http_hooks();
             }
         }
 
@@ -1347,22 +1364,17 @@ impl RunCommand {
         if self.run.common.wasi.inherit_stderr.unwrap_or(true) {
             builder.inherit_stderr();
         }
-        self.run.configure_wasip2(&mut builder)?;
-        let mut ctx = builder.build_p1();
-        if let Some(max) = self.run.common.wasi.max_resources {
-            ctx.ctx().table.set_max_capacity(max);
-            #[cfg(feature = "component-model-async")]
-            if let Some(table) = store.concurrent_resource_table() {
-                table.set_max_capacity(max);
-            }
-        }
-        if let Some(fuel) = self.run.common.wasi.hostcall_fuel {
-            store.set_hostcall_fuel(fuel);
-        }
-        if let Some(max) = self.run.common.wasi.max_component_handles {
-            store.set_max_component_handles(max);
-        }
-        store.data_mut().wasip1_ctx = Some(ctx);
+        // It's ok to block the current thread since we're the only thread in
+        // the program as the CLI. This helps improve the performance of some
+        // blocking operations in WASI, for example, by skipping the
+        // back-and-forth between sync and async.
+        //
+        // However, do not set this if a timeout is configured, as that would
+        // cause the timeout to be ignored if the guest does, for example,
+        // something like `sleep(FOREVER)`.
+        self.run
+            .configure_wasip2(&mut builder, self.run.common.wasm.timeout.is_none())?;
+        store.data_mut().wasip1_ctx = Some(builder.build_p1());
         Ok(())
     }
 
@@ -1429,22 +1441,10 @@ impl WasiView for Host {
 }
 
 #[cfg(feature = "wasi-http")]
-impl wasmtime_wasi_http::p2::WasiHttpView for Host {
-    fn http(&mut self) -> wasmtime_wasi_http::p2::WasiHttpCtxView<'_> {
+impl wasmtime_wasi_http::WasiHttpView for Host {
+    fn http(&mut self) -> wasmtime_wasi_http::WasiHttpCtxView<'_> {
         let ctx = self.wasi_http.as_mut().unwrap();
-        wasmtime_wasi_http::p2::WasiHttpCtxView {
-            table: WasiView::ctx(self.wasip1_ctx.as_mut().unwrap()).table,
-            ctx,
-            hooks: &mut self.wasi_http_hooks,
-        }
-    }
-}
-
-#[cfg(all(feature = "wasi-http", feature = "component-model-async"))]
-impl wasmtime_wasi_http::p3::WasiHttpView for Host {
-    fn http(&mut self) -> wasmtime_wasi_http::p3::WasiHttpCtxView<'_> {
-        let ctx = self.wasi_http.as_mut().unwrap();
-        wasmtime_wasi_http::p3::WasiHttpCtxView {
+        wasmtime_wasi_http::WasiHttpCtxView {
             table: WasiView::ctx(self.wasip1_ctx.as_mut().unwrap()).table,
             ctx,
             hooks: &mut self.wasi_http_hooks,
@@ -1460,28 +1460,4 @@ impl wasmtime_wasi_tls::WasiTlsView for Host {
             ctx: self.wasi_tls.as_mut().unwrap(),
         }
     }
-}
-
-#[cfg(feature = "coredump")]
-fn write_core_dump(
-    store: &mut Store<Host>,
-    err: &wasmtime::Error,
-    name: &str,
-    path: &str,
-) -> Result<()> {
-    use std::fs::File;
-    use std::io::Write;
-
-    let core_dump = err
-        .downcast_ref::<wasmtime::WasmCoreDump>()
-        .expect("should have been configured to capture core dumps");
-
-    let core_dump = core_dump.serialize(store, name);
-
-    let mut core_dump_file =
-        File::create(path).with_context(|| format!("failed to create file at `{path}`"))?;
-    core_dump_file
-        .write_all(&core_dump)
-        .with_context(|| format!("failed to write core dump file at `{path}`"))?;
-    Ok(())
 }

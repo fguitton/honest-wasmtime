@@ -1,16 +1,16 @@
 use crate::linker::{Definition, DefinitionType};
 use crate::prelude::*;
 use crate::runtime::vm::{
-    self, Imports, ModuleRuntimeInfo, VMFuncRef, VMFunctionImport, VMGlobalImport, VMMemoryImport,
-    VMStore, VMTableImport, VMTagImport,
+    self, Imports, ModuleRuntimeInfo, UncaughtException, VMFuncRef, VMFunctionImport,
+    VMGlobalImport, VMMemoryImport, VMStore, VMTableImport, VMTagImport,
 };
 use crate::store::{
     AllocateInstanceKind, Asyncness, InstanceId, StoreInstanceId, StoreOpaque, StoreResourceLimiter,
 };
 use crate::types::matching;
 use crate::{
-    AsContextMut, Engine, Export, Extern, Func, Global, Memory, Module, ModuleExport, SharedMemory,
-    StoreContext, StoreContextMut, Table, Tag, TypedFunc,
+    AsContext, AsContextMut, Engine, Export, Extern, Func, Global, Memory, Module, ModuleExport,
+    SharedMemory, StoreContext, StoreContextMut, Table, Tag, TypedFunc,
 };
 use alloc::sync::Arc;
 use core::ptr::NonNull;
@@ -254,7 +254,7 @@ impl Instance {
         imports: Imports<'_>,
         asyncness: Asyncness,
     ) -> Result<Instance> {
-        let instance = {
+        let (instance, needs_startup) = {
             let (mut limiter, store) = store.0.resource_limiter_and_store_opaque();
             // SAFETY: the safety contract of `new_raw` is the same as this
             // function.
@@ -267,13 +267,15 @@ impl Instance {
         // function itself, but it's finalization of initialization of this
         // instance, for example for complicated global initialization
         // expressions.
-        if instance.id.get_mut(store.0).needs_startup() {
+        if needs_startup {
             if asyncness == Asyncness::No {
-                instance.start_raw(store)?;
+                instance.start_raw(store, UncaughtException::Propagate)?;
             } else {
                 #[cfg(feature = "async")]
                 {
-                    store.on_fiber(|store| instance.start_raw(store)).await??;
+                    store
+                        .on_fiber(|store| instance.start_raw(store, UncaughtException::Propagate))
+                        .await??;
                 }
                 #[cfg(not(feature = "async"))]
                 unreachable!();
@@ -285,24 +287,26 @@ impl Instance {
     /// Internal function to create an instance which doesn't have its `start`
     /// function run yet.
     ///
-    /// This is not intended to be exposed from Wasmtime, it's intended to
-    /// refactor out common code from `new_started` and `new_started_async`.
-    ///
-    /// Note that this step needs to be run on a fiber in async mode even
-    /// though it doesn't do any blocking work because an async resource
-    /// limiter may need to yield.
-    ///
     /// # Unsafety
     ///
     /// This method is unsafe because it does not type-check the `imports`
     /// provided. The `imports` provided must be suitable for the module
     /// provided as well.
-    async unsafe fn new_raw(
+    pub(crate) async unsafe fn new_raw(
         store: &mut StoreOpaque,
         mut limiter: Option<&mut StoreResourceLimiter<'_>>,
         module: &Module,
         imports: Imports<'_>,
-    ) -> Result<Instance> {
+    ) -> Result<(Instance, bool)> {
+        // The trace cannot yet represent GC references.
+        if module.env_module().needs_gc_heap {
+            store.rr.reject("GC or exception-using modules")?;
+        }
+        // Other threads may write to shared memories at any time, which the
+        // trace cannot represent.
+        if module.env_module().memories.values().any(|m| m.shared) {
+            store.rr.reject("shared memories")?;
+        }
         if !Engine::same(store.engine(), module.engine()) {
             bail!("cross-`Engine` instantiation is not currently supported");
         }
@@ -335,21 +339,30 @@ impl Instance {
                 .await?
         };
 
+        let instance = Instance::from_wasmtime(id, store);
+
+        let needs_startup = instance.id.get_mut(store).needs_startup();
+
         // At this point the instance is created and stored within the store,
         // but it's also not quite usable just yet. Initialization hasn't
         // completed (e.g. active data/element segments) and the `start`
         // function additionally has not yet been invoked. That's the
         // responsibility of the caller to handle, however.
-        Ok(Instance::from_wasmtime(id, store))
+        store.rr_created_instance(instance, module)?;
+        Ok((instance, needs_startup))
     }
 
-    pub(crate) fn from_wasmtime(id: InstanceId, store: &mut StoreOpaque) -> Instance {
+    pub(crate) fn from_wasmtime(id: InstanceId, store: &StoreOpaque) -> Instance {
         Instance {
             id: StoreInstanceId::new(store.id(), id),
         }
     }
 
-    fn start_raw<T>(&self, store: &mut StoreContextMut<'_, T>) -> Result<()> {
+    pub(crate) fn start_raw<T>(
+        &self,
+        store: &mut StoreContextMut<'_, T>,
+        uncaught_exception: UncaughtException,
+    ) -> Result<()> {
         // If a start function is present, invoke it. Make sure we use all the
         // trap-handling configuration in `store` as well.
         let store_id = store.0.id();
@@ -365,9 +378,13 @@ impl Instance {
         let caller_vmctx = instance.vmctx();
         unsafe {
             let funcref = f.vm_func_ref(store.0);
-            super::func::invoke_wasm_and_catch_traps(store, |_default_caller, vm| {
-                VMFuncRef::array_call(funcref, vm, caller_vmctx, NonNull::from(&mut []))
-            })?;
+            super::func::invoke_wasm_and_catch_traps(
+                store,
+                uncaught_exception,
+                |_default_caller, vm| {
+                    VMFuncRef::array_call(funcref, vm, caller_vmctx, NonNull::from(&mut []))
+                },
+            )?;
         }
         Ok(())
     }
@@ -458,11 +475,22 @@ impl Instance {
         let store = store.as_context_mut().0;
 
         // Verify the `ModuleExport` matches the module used in this instance.
-        if self._module(store).id() != export.module {
+        if store.module_for_instance(self.id)?.id() != export.module {
             return None;
         }
 
         Some(self._get_export(store, export.entity))
+    }
+
+    /// Like `get_export`, for an export other than a function, which needs
+    /// only shared access to the store: function exports are populated
+    /// lazily.
+    fn get_data_export(&self, store: &StoreOpaque, name: &str) -> Option<Extern> {
+        let module = store[self.id].env_module();
+        let name = module.strings.get_atom(name)?;
+        let entity = *module.exports.get(&name)?;
+        let export = store[self.id].get_export_by_index(store.id(), entity)?;
+        Some(Extern::from_wasmtime_export(export, store.engine()))
     }
 
     fn _get_export(&self, store: &mut StoreOpaque, entity: EntityIndex) -> Extern {
@@ -530,8 +558,9 @@ impl Instance {
     /// # Panics
     ///
     /// Panics if `store` does not own this instance.
-    pub fn get_table(&self, store: impl AsContextMut, name: &str) -> Option<Table> {
-        self.get_export(store, name)?.into_table()
+    pub fn get_table(&self, store: impl AsContext, name: &str) -> Option<Table> {
+        self.get_data_export(store.as_context().0, name)?
+            .into_table()
     }
 
     /// Looks up an exported [`Memory`] value by name.
@@ -542,8 +571,9 @@ impl Instance {
     /// # Panics
     ///
     /// Panics if `store` does not own this instance.
-    pub fn get_memory(&self, store: impl AsContextMut, name: &str) -> Option<Memory> {
-        self.get_export(store, name)?.into_memory()
+    pub fn get_memory(&self, store: impl AsContext, name: &str) -> Option<Memory> {
+        self.get_data_export(store.as_context().0, name)?
+            .into_memory()
     }
 
     /// Looks up an exported [`SharedMemory`] value by name.
@@ -554,13 +584,9 @@ impl Instance {
     /// # Panics
     ///
     /// Panics if `store` does not own this instance.
-    pub fn get_shared_memory(
-        &self,
-        mut store: impl AsContextMut,
-        name: &str,
-    ) -> Option<SharedMemory> {
-        let mut store = store.as_context_mut();
-        self.get_export(&mut store, name)?.into_shared_memory()
+    pub fn get_shared_memory(&self, store: impl AsContext, name: &str) -> Option<SharedMemory> {
+        self.get_data_export(store.as_context().0, name)?
+            .into_shared_memory()
     }
 
     /// Looks up an exported [`Global`] value by name.
@@ -571,8 +597,9 @@ impl Instance {
     /// # Panics
     ///
     /// Panics if `store` does not own this instance.
-    pub fn get_global(&self, store: impl AsContextMut, name: &str) -> Option<Global> {
-        self.get_export(store, name)?.into_global()
+    pub fn get_global(&self, store: impl AsContext, name: &str) -> Option<Global> {
+        self.get_data_export(store.as_context().0, name)?
+            .into_global()
     }
 
     /// Looks up a tag [`Tag`] by name.
@@ -583,8 +610,8 @@ impl Instance {
     /// # Panics
     ///
     /// Panics if `store` does not own this instance.
-    pub fn get_tag(&self, store: impl AsContextMut, name: &str) -> Option<Tag> {
-        self.get_export(store, name)?.into_tag()
+    pub fn get_tag(&self, store: impl AsContext, name: &str) -> Option<Tag> {
+        self.get_data_export(store.as_context().0, name)?.into_tag()
     }
 
     #[allow(
@@ -1083,6 +1110,14 @@ where
         "cross-`Engine` instantiation is not currently supported"
     );
     let env_module = module.compiled_module().module();
+
+    // If this `Module` is actually internally to some other component then its
+    // compiled code may be specialized to that component's own imports, so we
+    // can't instantiate it here with arbitrary runtime-provided imports.
+    ensure!(
+        !env_module.component_internal,
+        "cannot instantiate a core module that is internal to a component"
+    );
     let expected_len = env_module.imports().count();
     let actual_len = import_args.len();
     if expected_len != actual_len {

@@ -18,22 +18,31 @@ use core::marker::PhantomData;
 use core::ops::Range;
 use wasmtime_environ::error::Error;
 
-cfg_if::cfg_if! {
-    if #[cfg(not(feature = "std"))] {
+mod raw;
+pub use raw::{RawFiber, RawFiberEntry, RawFiberSnapshot, RawFiberState};
+
+cfg_select! {
+    not(feature = "std") => {
         mod nostd;
         use nostd as imp;
         mod stackswitch;
-    } else if #[cfg(miri)] {
+    }
+    miri => {
         mod miri;
         use miri as imp;
-    } else if #[cfg(windows)] {
+        // Unused by Miri's fibers, but raw fibers refer to it.
+        mod stackswitch;
+    }
+    windows => {
         mod windows;
         use windows as imp;
-    } else if #[cfg(unix)] {
+    }
+    unix => {
         mod unix;
         use unix as imp;
         mod stackswitch;
-    } else {
+    }
+    _ => {
         mod nostd;
         use nostd as imp;
         mod stackswitch;
@@ -451,6 +460,10 @@ mod tests {
         }
         assert!(FiberStack::new(usize::MAX, true).is_err());
         assert!(FiberStack::new(usize::MAX, false).is_err());
+
+        for page_size in [4096, 16384, 65536] {
+            assert!(FiberStack::new(usize::MAX - page_size + 1, false).is_err());
+        }
     }
 
     #[test]

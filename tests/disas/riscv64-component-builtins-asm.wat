@@ -23,9 +23,9 @@
 ;;       mv      s8, a2
 ;;       mv      a3, s0
 ;;       ld      a1, 8(a1)
-;;       sd      a3, 0x30(a1)
+;;       sd      a3, 0x28(a1)
 ;;       ld      a2, 8(s0)
-;;       sd      a2, 0x38(a1)
+;;       sd      a2, 0x30(a1)
 ;;       lw      a1, 0x20(a0)
 ;;       sext.w  a1, a1
 ;;       bnez    a1, 8
@@ -53,7 +53,7 @@
 ;;       ret
 ;;       mv      a1, s4
 ;;       ld      a0, 0x10(a1)
-;;       ld      a2, 0x148(a0)
+;;       ld      a2, 0x140(a0)
 ;;       mv      a0, a1
 ;;       jalr    a2
 ;;       .byte   0x00, 0x00, 0x00, 0x00

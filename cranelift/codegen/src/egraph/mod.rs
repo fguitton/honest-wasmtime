@@ -1,7 +1,7 @@
 //! Support for egraphs represented in the DataFlowGraph.
 
 use crate::FxHashSet;
-use crate::alias_analysis::{AliasAnalysis, LastStores, OptResult};
+use crate::alias_analysis::{AliasAnalysis, MemoryState, OptResult};
 use crate::branch_to_trap::BranchToTrapAnalysis;
 use crate::ctxhash::{CtxEq, CtxHash, NullCtx};
 use crate::cursor::{Cursor, CursorPosition, FuncCursor};
@@ -56,6 +56,13 @@ impl<'a> EgraphBlockIter<'a> {
             iter.stack.push(root);
         }
         iter
+    }
+
+    /// Skip the strict descendants of the block just returned by `next`.
+    fn skip_children(&mut self) {
+        // `next` just pushed this block's immediate children onto the stack,
+        // so dropping those entries leaves all previously pending blocks in place.
+        self.stack.truncate(self.stack.len() - self.children.len());
     }
 }
 
@@ -151,11 +158,16 @@ where
     eclass_size: &'opt mut SecondaryMap<Value, u8>,
     pub(crate) gvn_map: &'opt mut ScopedHashMap<(Type, InstructionData), Option<Value>>,
     pub(crate) gvn_map_blocks: &'opt Vec<Block>,
+    /// The index of each block in `gvn_map_blocks`, set when the block is pushed.
+    gvn_map_depth: &'opt SecondaryMap<Block, u32>,
     pub(crate) remat_values: &'opt mut FxHashSet<Value>,
     pub(crate) stats: &'opt mut Stats,
     domtree: &'opt DominatorTree,
+    /// The pre-egraph control-flow graph, used by the alias analysis to lazily
+    /// build a post-dominator tree for dead-store elimination.
+    cfg: &'opt ControlFlowGraph,
     pub(crate) alias_analysis: &'opt mut AliasAnalysis<'analysis>,
-    pub(crate) alias_analysis_state: &'opt mut LastStores,
+    pub(crate) alias_analysis_state: &'opt mut MemoryState,
     pub(crate) branch_to_trap_analysis: &'opt mut BranchToTrapAnalysis,
     ctrl_plane: &'opt mut ControlPlane,
     // Held locally during optimization of one node (recursively):
@@ -175,12 +187,32 @@ pub(crate) enum NewOrExistingInst {
     Existing(Inst),
 }
 
+/// The type paired with an instruction's `InstructionData` throughout the
+/// e-graph: its controlling type variable, or, for a non-polymorphic
+/// instruction that has no controlling type (e.g. `f32const`), the type of its
+/// first result.
+#[inline]
+pub(crate) fn inst_ctrl_type(dfg: &DataFlowGraph, inst: Inst) -> Type {
+    let data = &dfg.insts[inst];
+    if data.opcode().constraints().requires_typevar_operand() {
+        let operand = data
+            .typevar_operand(&dfg.value_lists)
+            .expect("instruction format should have a designated operand");
+        dfg.value_type(operand)
+    } else {
+        match dfg.inst_results_list(inst).first(&dfg.value_lists) {
+            Some(result) => dfg.value_type(result),
+            None => crate::ir::types::INVALID,
+        }
+    }
+}
+
 impl NewOrExistingInst {
     fn get_inst_key<'a>(&'a self, dfg: &'a DataFlowGraph) -> (Type, InstructionData) {
         match self {
             NewOrExistingInst::New(data, ty) => (*ty, *data),
             NewOrExistingInst::Existing(inst) => {
-                let ty = dfg.ctrl_typevar(*inst);
+                let ty = inst_ctrl_type(dfg, *inst);
                 (ty, dfg.insts[*inst])
             }
         }
@@ -250,7 +282,7 @@ where
                 NewOrExistingInst::Existing(inst) => {
                     self.stats.pure_inst_insert_orig += 1;
                     let result = self.func.dfg.first_result(inst);
-                    let ty = self.func.dfg.ctrl_typevar(inst);
+                    let ty = inst_ctrl_type(&self.func.dfg, inst);
                     (inst, result, ty)
                 }
             };
@@ -339,13 +371,10 @@ where
             block,
             self.gvn_map_blocks
         );
-        self.gvn_map_blocks
-            .iter()
-            .enumerate()
-            .rev()
-            .find(|&(_, b)| *b == block)
-            .unwrap()
-            .0
+        let depth =
+            usize::try_from(self.gvn_map_depth[block]).expect("GVN depth should fit in usize");
+        debug_assert_eq!(self.gvn_map_blocks[depth], block);
+        depth
     }
 
     /// Optimizes an enode by applying any matching mid-end rewrite
@@ -494,7 +523,13 @@ where
         // First, can we try to deduplicate? We need to keep some copy
         // of the instruction around because it's side-effecting, but
         // we may be able to reuse an earlier instance of it.
-        if is_mergeable_for_egraph(self.func, inst) {
+        //
+        // If we insert this instruction into the GVN map as a new
+        // entry, remember its key: alias analysis below may still
+        // remove it (e.g. a mergeable `readonly` load), in which case
+        // the GVN entry must be updated to name the replacement value
+        // rather than this instruction's (soon-removed) result.
+        let gvn_key = if is_mergeable_for_egraph(self.func, inst) {
             let result = self.func.dfg.inst_results(inst).get(0).copied();
             trace!(" -> mergeable side-effecting op {}", inst);
 
@@ -508,7 +543,7 @@ where
             // skeleton (`Layout`), we need to be mindful of whether
             // our current position is dominated by an instance of the
             // instruction. (See #5796 for details.)
-            let ty = self.func.dfg.ctrl_typevar(inst);
+            let ty = inst_ctrl_type(&self.func.dfg, inst);
             match self
                 .gvn_map
                 .entry(&NullCtx, (ty, self.func.dfg.insts[inst]))
@@ -532,7 +567,7 @@ where
                         }
                         (_, _) => unreachable!(),
                     }
-                    Some(SkeletonInstSimplification::Remove)
+                    return Some(SkeletonInstSimplification::Remove);
                 }
                 ScopedEntry::Vacant(v) => {
                     // Otherwise, insert it into the value-map.
@@ -542,42 +577,53 @@ where
                     }
                     v.insert(result);
                     trace!(" -> inserts as new (no GVN)");
-                    None
+                    Some((ty, self.func.dfg.insts[inst]))
                 }
             }
-        }
-        // Otherwise, if a load or store, process it with the alias
-        // analysis to see if we can optimize it (rewrite in terms of
-        // an earlier load or stored value, or remove an idempotent store).
-        else {
-            match self
-                .alias_analysis
-                .process_inst(self.func, self.alias_analysis_state, inst)
-            {
-                OptResult::AliasedLoad(new_result) => {
-                    self.stats.alias_analysis_removed_load += 1;
-                    let result = self.func.dfg.first_result(inst);
-                    trace!(
-                        " -> inst {} has result {} replaced with {}",
-                        inst, result, new_result
-                    );
-                    self.value_to_opt_value[result] = new_result;
-                    self.available_block[result] = self.available_block[new_result];
-                    Some(SkeletonInstSimplification::Remove)
+        } else {
+            None
+        };
+
+        // Otherwise, if a load or store, process it with the alias analysis to
+        // see if we can optimize it (rewrite in terms of an earlier load or
+        // stored value, or remove an idempotent store).
+        match self
+            .alias_analysis
+            .process_inst(self.func, self.cfg, self.alias_analysis_state, inst)
+        {
+            OptResult::AliasedLoad(new_result) => {
+                self.stats.alias_analysis_removed_load += 1;
+                let result = self.func.dfg.first_result(inst);
+                trace!(
+                    " -> inst {} has result {} replaced with {}",
+                    inst, result, new_result
+                );
+                self.value_to_opt_value[result] = new_result;
+                self.available_block[result] = self.available_block[new_result];
+                if let Some(key) = gvn_key {
+                    let depth = self.gvn_map.depth();
+                    debug_assert!(self.gvn_map.get(&NullCtx, &key).is_some());
+                    self.gvn_map
+                        .insert_with_depth(&NullCtx, key, Some(new_result), depth);
                 }
-                OptResult::IdempotentStore => {
-                    self.stats.alias_analysis_removed_store += 1;
-                    Some(SkeletonInstSimplification::Remove)
+                Some(SkeletonInstSimplification::Remove)
+            }
+            OptResult::IdempotentStore => {
+                self.stats.alias_analysis_removed_idempotent_store += 1;
+                Some(SkeletonInstSimplification::Remove)
+            }
+            OptResult::DeadStore { dead, overwriter } => {
+                self.stats.alias_analysis_removed_dead_store += 1;
+                Some(SkeletonInstSimplification::RemoveDeadStore { dead, overwriter })
+            }
+            OptResult::None => {
+                // Generic side-effecting op -- always keep it, and
+                // set its results to identity-map to original values.
+                for &result in self.func.dfg.inst_results(inst) {
+                    self.value_to_opt_value[result] = result;
+                    self.available_block[result] = block;
                 }
-                OptResult::None => {
-                    // Generic side-effecting op -- always keep it, and
-                    // set its results to identity-map to original values.
-                    for &result in self.func.dfg.inst_results(inst) {
-                        self.value_to_opt_value[result] = result;
-                        self.available_block[result] = block;
-                    }
-                    None
-                }
+                None
             }
         }
     }
@@ -590,10 +636,8 @@ where
         // but a separate `eliminate_unreachable_code` pass handles removing
         // them after the egraph pass completes.
         //
-        // We do NOT yet support simplifying non-terminators into terminators
-        // (e.g. `trapz` into `trap`) because that would introduce a
-        // terminator in the middle of a block, requiring removal of trailing
-        // instructions and their value definitions.
+        // An unconditional trap also discards the suffix of the current
+        // block. The first traversal skips its strictly dominated blocks.
 
         let mut guard = TakeAndReplace::new(self, |x| &mut x.optimized_insts);
         let (ctx, optimized_insts) = guard.get();
@@ -630,8 +674,12 @@ where
         );
         while let Some(simplification) = optimized_insts.pop() {
             let (new_inst, new_val) = match simplification {
+                // A proven unconditional trap makes all following work unreachable.
+                SkeletonInstSimplification::TerminateWithTrap { .. } => {
+                    return Some(simplification);
+                }
                 // We can't do better than completely removing the skeleton
-                // instruction, so short-cicuit the loop and eagerly return the
+                // instruction, so short-circuit the loop and eagerly return the
                 // `Remove*` simplifications.
                 SkeletonInstSimplification::Remove => {
                     log::trace!(" -> simplify_skeleton: remove inst");
@@ -671,6 +719,14 @@ where
                         ctx.func.dfg.display_inst(second),
                     );
                     return Some(SkeletonInstSimplification::ReplaceWithTwo { first, second });
+                }
+
+                SkeletonInstSimplification::RemoveDeadStore { dead, overwriter } => {
+                    log::trace!(
+                        " -> simplify_skeleton: remove other: {dead}: {}",
+                        ctx.func.dfg.display_inst(dead)
+                    );
+                    return Some(SkeletonInstSimplification::RemoveDeadStore { dead, overwriter });
                 }
 
                 // For instruction replacement simplification, we want to check
@@ -734,6 +790,37 @@ where
     }
 }
 
+impl SkeletonInstSimplification {
+    /// Does this simplification rewrite a block terminator, and thus
+    /// potentially change the CFG?
+    fn rewrites_terminator(&self, dfg: &DataFlowGraph) -> bool {
+        let is_terminator = |inst: Inst| dfg.insts[inst].opcode().is_terminator();
+        match self {
+            SkeletonInstSimplification::TerminateWithTrap { .. } => true,
+            // Removing an instruction never rewrites a terminator: a block's
+            // terminator cannot be removed or the block would become invalid.
+            SkeletonInstSimplification::Remove
+            | SkeletonInstSimplification::RemoveWithVal { .. }
+            | SkeletonInstSimplification::RemoveDeadStore { .. } => false,
+
+            // Swapping a conditional branch/trap's condition operand leaves the
+            // opcode and successors in place, so the CFG is preserved.
+            SkeletonInstSimplification::ReplaceBranchCond { .. } => false,
+
+            // A one-for-one replacement (e.g. `brif` with a constant condition
+            // into `jump`) rewrites a terminator exactly when the replacement
+            // instruction is itself a terminator.
+            SkeletonInstSimplification::Replace { inst }
+            | SkeletonInstSimplification::ReplaceWithVal { inst, .. } => is_terminator(*inst),
+
+            // Replacing one instruction with two (e.g. a branch to a
+            // trap-only block into a conditional trap plus a jump) rewrites a
+            // terminator exactly when the trailing instruction is a terminator.
+            SkeletonInstSimplification::ReplaceWithTwo { second, .. } => is_terminator(*second),
+        }
+    }
+}
+
 impl<'a> EgraphPass<'a> {
     /// Create a new EgraphPass.
     pub fn new(
@@ -746,13 +833,13 @@ impl<'a> EgraphPass<'a> {
         enable_licm: bool,
     ) -> Self {
         Self {
-            enable_licm,
             func,
             domtree,
             loop_analysis,
             alias_analysis,
             ctrl_plane,
             cfg,
+            enable_licm,
             branch_to_trap_analysis: BranchToTrapAnalysis::default(),
             stats: Stats::default(),
             remat_values: FxHashSet::default(),
@@ -761,7 +848,7 @@ impl<'a> EgraphPass<'a> {
 
     /// Run the process.
     pub fn run(&mut self) {
-        self.remove_pure_and_optimize();
+        let cfg_maybe_changed = self.remove_pure_and_optimize();
 
         trace!("egraph built:\n{}\n", self.func.display());
         if cfg!(feature = "trace-log") {
@@ -778,12 +865,15 @@ impl<'a> EgraphPass<'a> {
 
         // Branch simplification could have mutated the CFG and made some blocks
         // unreachable; recompute the CFG, find which blocks are still
-        // reachable, and remove those that aren't.
-        self.cfg.compute(self.func);
-        let reachable_blocks = self.find_reachable_blocks();
-        crate::unreachable_code::eliminate_unreachable_code(self.func, self.cfg, |block| {
-            reachable_blocks.contains(block)
-        });
+        // reachable, and remove those that aren't. But only do this if we
+        // rewrote a block terminator, because otherwise the CFG is unchanged.
+        if cfg_maybe_changed {
+            self.cfg.compute(self.func);
+            let reachable_blocks = self.find_reachable_blocks();
+            crate::unreachable_code::eliminate_unreachable_code(self.func, self.cfg, |block| {
+                reachable_blocks.contains(block)
+            });
+        }
 
         self.elaborate();
 
@@ -809,8 +899,15 @@ impl<'a> EgraphPass<'a> {
     /// because the eclass can continue to be updated and we need to
     /// only refer to its subset that exists at this stage, to
     /// maintain acyclicity.)
-    fn remove_pure_and_optimize(&mut self) {
+    ///
+    /// Returns whether we may have modified the CFG (i.e. rewrote a
+    /// terminator).
+    fn remove_pure_and_optimize(&mut self) -> bool {
         let mut cursor = FuncCursor::new(self.func);
+
+        // Set to `true` if any skeleton simplification rewrites a terminator and
+        // thus may have made some blocks unreachable. See `run`.
+        let mut cfg_maybe_changed = false;
         let mut value_to_opt_value: SecondaryMap<Value, Value> =
             SecondaryMap::with_default(Value::reserved_value());
 
@@ -836,6 +933,7 @@ impl<'a> EgraphPass<'a> {
         // The block in the domtree preorder traversal at each level
         // of the GVN map.
         let mut gvn_map_blocks: Vec<Block> = vec![];
+        let mut gvn_map_depth: SecondaryMap<Block, u32> = SecondaryMap::new();
 
         // To get the best possible merging and canonicalization, we
         // track where a value is "available" at: this is the
@@ -866,7 +964,8 @@ impl<'a> EgraphPass<'a> {
         // See `EgraphBlockIter` for why we use this particular block
         // ordering.
         let domtree = self.domtree;
-        for block in EgraphBlockIter::new(domtree) {
+        let mut blocks = EgraphBlockIter::new(domtree);
+        while let Some(block) = blocks.next() {
             // Maintain GVN scoping: pop scopes until the top of the
             // stack is the immediate dominator of this block.
             while gvn_map_blocks
@@ -875,10 +974,15 @@ impl<'a> EgraphPass<'a> {
             {
                 gvn_map_blocks.pop();
                 gvn_map.decrement_depth();
+                self.alias_analysis.pop_scope();
             }
 
             gvn_map.increment_depth();
+            gvn_map_depth[block] =
+                u32::try_from(gvn_map_blocks.len()).expect("GVN depth should fit in u32");
             gvn_map_blocks.push(block);
+
+            let mut alias_analysis_state = self.alias_analysis.push_scope(&*self.cfg, block);
 
             // Check that `gvn_map_blocks` is the path from this block up to the
             // root in the dominator tree.
@@ -896,8 +1000,6 @@ impl<'a> EgraphPass<'a> {
 
             trace!("Processing block {}", block);
             cursor.set_position(CursorPosition::Before(block));
-
-            let mut alias_analysis_state = self.alias_analysis.block_starting_state(block);
 
             for &param in cursor.func.dfg.block_params(block) {
                 trace!("creating initial singleton eclass for blockparam {}", param);
@@ -934,6 +1036,7 @@ impl<'a> EgraphPass<'a> {
                     value_to_opt_value: &mut value_to_opt_value,
                     gvn_map: &mut gvn_map,
                     gvn_map_blocks: &mut gvn_map_blocks,
+                    gvn_map_depth: &gvn_map_depth,
                     available_block: &mut available_block,
                     eclass_size: &mut eclass_size,
                     rewrite_depth: 0,
@@ -942,6 +1045,7 @@ impl<'a> EgraphPass<'a> {
                     remat_values: &mut self.remat_values,
                     stats: &mut self.stats,
                     domtree: &self.domtree,
+                    cfg: &*self.cfg,
                     alias_analysis: self.alias_analysis,
                     alias_analysis_state: &mut alias_analysis_state,
                     branch_to_trap_analysis: &mut self.branch_to_trap_analysis,
@@ -962,16 +1066,33 @@ impl<'a> EgraphPass<'a> {
                     cursor.remove_inst_and_step_back();
                 } else {
                     if let Some(cmd) = ctx.optimize_skeleton_inst(inst, block) {
+                        cfg_maybe_changed |= cmd.rewrites_terminator(&cursor.func.dfg);
+                        let ends_block =
+                            matches!(cmd, SkeletonInstSimplification::TerminateWithTrap { .. });
                         Self::execute_skeleton_inst_simplification(
                             cmd,
                             &mut cursor,
                             &mut value_to_opt_value,
                             inst,
                         );
+                        if ends_block {
+                            // This block now ends in a trap, so every block it strictly
+                            // dominates is unreachable.
+                            blocks.skip_children();
+                            break;
+                        }
                     }
                 }
             }
+
+            // Save this block's exit state, so that any of its successors for
+            // which it is the sole predecessor can inherit that exit state
+            // directly instead of falling back to the initial (and possibly
+            // outdated, after optimizations) initial block-input snapshot.
+            self.alias_analysis
+                .finish_scope(block, alias_analysis_state);
         }
+        cfg_maybe_changed
     }
 
     /// Find the set of blocks reachable from the entry block by
@@ -1002,6 +1123,8 @@ impl<'a> EgraphPass<'a> {
         value_to_opt_value: &mut SecondaryMap<Value, Value>,
         old_inst: Inst,
     ) {
+        let old_is_terminator = cursor.func.dfg.insts[old_inst].opcode().is_terminator();
+
         // Redirect uses of `old_val` to `new_val`.
         let forward_val = |cursor: &mut FuncCursor<'_>,
                            value_to_opt_value: &mut SecondaryMap<_, _>,
@@ -1047,8 +1170,26 @@ impl<'a> EgraphPass<'a> {
         }
 
         let (new_inst, new_val) = match simplification {
+            SkeletonInstSimplification::TerminateWithTrap { code } => {
+                let trap = cursor.func.dfg.make_inst(InstructionData::Trap {
+                    opcode: crate::ir::Opcode::Trap,
+                    code,
+                });
+                if let Some(loc) = old_srcloc {
+                    cursor.func.srclocs[trap] = loc;
+                }
+                cursor.insert_inst(trap);
+                while cursor.current_inst().is_some() {
+                    cursor.remove_inst();
+                }
+                return;
+            }
             SkeletonInstSimplification::Remove => {
                 cursor.remove_inst_and_step_back();
+                debug_assert!(
+                    !old_is_terminator,
+                    "cannot remove a block terminator (the block would become invalid)",
+                );
                 return;
             }
             SkeletonInstSimplification::RemoveWithVal { val } => {
@@ -1056,6 +1197,10 @@ impl<'a> EgraphPass<'a> {
                 let old_val = cursor.func.dfg.first_result(old_inst);
                 cursor.func.dfg.detach_inst_results(old_inst);
                 forward_val(cursor, value_to_opt_value, old_val, val);
+                debug_assert!(
+                    !old_is_terminator,
+                    "cannot remove a block terminator (the block would become invalid)",
+                );
                 return;
             }
             SkeletonInstSimplification::ReplaceBranchCond { cond } => {
@@ -1074,6 +1219,8 @@ impl<'a> EgraphPass<'a> {
                 // condition or it can be GVN'd.
                 self_map_operands(&cursor.func.dfg, value_to_opt_value, old_inst);
                 reprocess_from(cursor, old_inst);
+                // The opcode and successors are unchanged, so the CFG is
+                // preserved.
                 return;
             }
             SkeletonInstSimplification::ReplaceWithTwo { first, second } => {
@@ -1085,12 +1232,13 @@ impl<'a> EgraphPass<'a> {
                 debug_assert!(cursor.func.dfg.inst_results(first).is_empty());
                 debug_assert!(cursor.func.dfg.inst_results(second).is_empty());
 
+                debug_assert!(!cursor.func.dfg.insts[first].opcode().is_terminator());
                 // If the instruction we're replacing is a block terminator,
                 // then the trailing new instruction must also be a terminator,
                 // so the block remains well-formed.
-                debug_assert!(
-                    !cursor.func.dfg.insts[old_inst].opcode().is_terminator()
-                        || cursor.func.dfg.insts[second].opcode().is_terminator()
+                debug_assert_eq!(
+                    old_is_terminator,
+                    cursor.func.dfg.insts[second].opcode().is_terminator()
                 );
 
                 if let Some(old_srcloc) = old_srcloc {
@@ -1103,6 +1251,13 @@ impl<'a> EgraphPass<'a> {
                 self_map_operands(&cursor.func.dfg, value_to_opt_value, first);
                 self_map_operands(&cursor.func.dfg, value_to_opt_value, second);
                 reprocess_from(cursor, first);
+                return;
+            }
+            SkeletonInstSimplification::RemoveDeadStore { dead, overwriter } => {
+                assert!(!matches!(cursor.position(), CursorPosition::At(inst) if inst == dead));
+                cursor.func.layout.remove_inst(dead);
+                self_map_operands(&cursor.func.dfg, value_to_opt_value, overwriter);
+                cursor.prev_inst();
                 return;
             }
 
@@ -1137,6 +1292,11 @@ impl<'a> EgraphPass<'a> {
 
         self_map_operands(&cursor.func.dfg, value_to_opt_value, new_inst);
         reprocess_from(cursor, new_inst);
+
+        debug_assert_eq!(
+            old_is_terminator,
+            cursor.func.dfg.insts[new_inst].opcode().is_terminator()
+        );
     }
 
     /// Scoped elaboration: compute a final ordering of op computation
@@ -1243,7 +1403,8 @@ pub(crate) struct Stats {
     pub(crate) skeleton_inst_simplified: u64,
     pub(crate) skeleton_inst_gvn: u64,
     pub(crate) alias_analysis_removed_load: u64,
-    pub(crate) alias_analysis_removed_store: u64,
+    pub(crate) alias_analysis_removed_idempotent_store: u64,
+    pub(crate) alias_analysis_removed_dead_store: u64,
     pub(crate) new_inst: u64,
     pub(crate) union: u64,
     pub(crate) subsume: u64,

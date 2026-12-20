@@ -1,10 +1,7 @@
 use libtest_mimic::{Arguments, FormatSetting, Trial};
 use std::sync::{Condvar, LazyLock, Mutex};
-use wasmtime::{
-    Config, Enabled, Engine, InstanceAllocationStrategy, PoolingAllocationConfig, bail,
-    error::Context as _,
-};
-use wasmtime_test_util::wast::{Collector, Compiler, WastConfig, WastTest, limits};
+use wasmtime::{Enabled, Engine, bail, error::Context as _};
+use wasmtime_test_util::wast::{Compiler, WastConfig, WastTest, limits};
 use wasmtime_wast::{Async, SpectestConfig, WastContext};
 
 fn main() {
@@ -23,42 +20,14 @@ fn main() {
         .ok()
         .map(|s| s.split(" ").map(|s| s.to_string()).collect::<Vec<_>>());
 
-    let mut add_trial = |test: &WastTest, config: WastConfig| {
-        let name = format!(
-            "{:?}/{}{}{}",
-            config.compiler,
-            if config.pooling { "pooling/" } else { "" },
-            if config.collector != Collector::Auto {
-                format!("{:?}/", config.collector)
-            } else {
-                String::new()
-            },
-            test.path.to_str().unwrap()
-        );
-
-        // Don't add this trial if we are only running GC-related tests and it
-        // doesn't look like a GC-related test.
-        if let Some(ks) = &gc_keywords {
-            if config.collector == Collector::Auto && !ks.iter().any(|kw| name.contains(kw)) {
-                return;
-            }
-        }
-
-        let trial = Trial::test(name, {
-            let test = test.clone();
-            move || run_wast(&test, config).map_err(|e| format!("{e:?}").into())
-        });
-
-        trials.push(trial);
-    };
-
     // List of supported compilers, filtered by what our current host supports.
-    let mut compilers = vec![
-        Compiler::CraneliftNative,
-        Compiler::Winch,
-        Compiler::CraneliftPulley,
-    ];
+    // If the current host doesn't support anything native, then test pulley
+    // instead.
+    let mut compilers = vec![Compiler::CraneliftNative, Compiler::Winch];
     compilers.retain(|c| c.supports_host());
+    if compilers.is_empty() {
+        compilers.push(Compiler::CraneliftPulley);
+    }
 
     // Only test one compiler in ASAN since we're mostly interested in testing
     // runtime code, not compiler-generated code.
@@ -70,62 +39,34 @@ fn main() {
     // leave the full combinatorial matrix and such to fuzz testing which
     // configures many more settings than those configured here.
     for test in tests {
-        let collector = if test.test_uses_gc_types() {
-            Collector::DeferredReferenceCounting
-        } else {
-            Collector::Auto
-        };
-
-        // Run this test in all supported compilers.
-        for compiler in compilers.iter().copied() {
-            add_trial(
-                &test,
-                WastConfig {
-                    compiler,
-                    pooling: false,
-                    collector,
-                },
-            );
-        }
-
-        // Don't do extra tests in ASAN as it takes awhile and is unlikely to
-        // reap much benefit.
-        if cfg!(asan) {
+        if test.config.stack_switching() && !cfg!(all(target_arch = "x86_64", target_os = "linux"))
+        {
             continue;
         }
 
-        let compiler = compilers[0];
+        let name = test.path.to_str().unwrap();
 
-        // Run this test with the pooling allocator under the default compiler.
-        add_trial(
-            &test,
-            WastConfig {
-                compiler,
-                pooling: true,
-                collector,
-            },
-        );
+        // Don't add this trial if we are only running GC-related tests and it
+        // doesn't look like a GC-related test.
+        if let Some(ks) = &gc_keywords {
+            if !ks.iter().any(|kw| name.contains(kw)) {
+                continue;
+            }
+        }
 
-        // If applicable, also run with the null collector in addition to the
-        // default collector.
-        if test.test_uses_gc_types() {
-            add_trial(
-                &test,
-                WastConfig {
-                    compiler,
-                    pooling: false,
-                    collector: Collector::Null,
-                },
-            );
+        for compiler in compilers.iter() {
+            let config = WastConfig {
+                compiler: *compiler,
+                pooling: false,
+            };
+            let name = format!("{compiler:?}/{name}");
 
-            add_trial(
-                &test,
-                WastConfig {
-                    compiler,
-                    pooling: false,
-                    collector: Collector::Copying,
-                },
-            );
+            let trial = Trial::test(name.to_string(), {
+                let test = test.clone();
+                move || run_wast(&test, config).map_err(|e| format!("{e:?}").into())
+            });
+
+            trials.push(trial);
         }
     }
 
@@ -142,7 +83,7 @@ fn main() {
 // function which actually executes the `wast` test suite given the `strategy`
 // to compile it.
 fn run_wast(test: &WastTest, config: WastConfig) -> wasmtime::Result<()> {
-    let test_config = test.config.clone();
+    let test_config = &test.config;
 
     // Determine whether this test is expected to fail or pass. Regardless the
     // test is executed and the result of the execution is asserted to match
@@ -150,26 +91,33 @@ fn run_wast(test: &WastTest, config: WastConfig) -> wasmtime::Result<()> {
     // panic or segfault as a result.
     //
     // Updates to whether a test should pass or fail should be done in the
-    // `crates/wast-util/src/lib.rs` file.
+    // `crates/test-util/src/wast.rs` file.
     let should_fail = test.should_fail(&config);
 
     let multi_memory = test_config.multi_memory();
     let test_hogs_memory = test_config.hogs_memory();
     let relaxed_simd = test_config.relaxed_simd();
 
+    // Skip memory-intensive tests on ASAN. Some of these require gracefully
+    // handling OOM but ASAN hard-aborts on OOM.
+    if test_hogs_memory && cfg!(asan) {
+        return Ok(());
+    }
+
     let is_cranelift = match config.compiler {
         Compiler::CraneliftNative | Compiler::CraneliftPulley => true,
         _ => false,
     };
 
-    let mut cfg = Config::new();
-    cfg.shared_memory(true);
-    wasmtime_test_util::wasmtime_wast::apply_test_config(&mut cfg, &test_config);
-    wasmtime_test_util::wasmtime_wast::apply_wast_config(&mut cfg, &config);
+    let mut opts = config.compiler.common_options();
+    opts.wasm.shared_memory = Some(true);
 
     if is_cranelift {
-        cfg.cranelift_debug_verifier(true);
-        cfg.cranelift_wasmtime_debug_checks(true);
+        opts.codegen.cranelift_debug_verifier = Some(true);
+        opts.codegen.cranelift.push((
+            "wasmtime_debug_checks".to_string(),
+            Some("true".to_string()),
+        ));
     }
 
     // By default we'll allocate huge chunks (6gb) of the address space for each
@@ -201,11 +149,10 @@ fn run_wast(test: &WastTest, config: WastConfig) -> wasmtime::Result<()> {
         // Don't use 4gb address space reservations when not hogging memory, and
         // also don't reserve lots of memory after dynamic memories for growth
         // (makes growth slower).
-        cfg.memory_reservation(2 * u64::from(wasmtime_environ::Memory::DEFAULT_PAGE_SIZE));
-        cfg.memory_reservation_for_growth(0);
-
-        let small_guard = 64 * 1024;
-        cfg.memory_guard_size(small_guard);
+        opts.opts.memory_reservation =
+            Some(2 * u64::from(wasmtime_environ::Memory::DEFAULT_PAGE_SIZE));
+        opts.opts.memory_reservation_for_growth = Some(0);
+        opts.opts.memory_guard_size = Some(64 * 1024);
     }
 
     let _pooling_lock = if config.pooling {
@@ -228,33 +175,40 @@ fn run_wast(test: &WastTest, config: WastConfig) -> wasmtime::Result<()> {
         // impact.
         let max_memory_size = limits::MEMORY_SIZE;
         if multi_memory {
-            cfg.memory_reservation(max_memory_size as u64);
-            cfg.memory_reservation_for_growth(0);
-            cfg.memory_guard_size(0);
+            opts.opts.memory_reservation = Some(max_memory_size as u64);
+            opts.opts.memory_reservation_for_growth = Some(0);
+            opts.opts.memory_guard_size = Some(0);
         }
 
-        let mut pool = PoolingAllocationConfig::default();
-        pool.total_memories(limits::MEMORIES * 2)
-            .max_memory_protection_keys(2)
-            .max_memory_size(max_memory_size)
-            .max_memories_per_module(if multi_memory {
-                limits::MEMORIES_PER_MODULE
-            } else {
-                1
-            })
-            .max_tables_per_module(limits::TABLES_PER_MODULE);
+        let o = &mut opts.opts;
+        o.pooling_allocator = Some(true);
+        o.pooling_total_memories = Some(limits::MEMORIES * 2);
+        o.pooling_max_memory_size = Some(max_memory_size);
+        o.pooling_max_memories_per_module = Some(if multi_memory {
+            limits::MEMORIES_PER_MODULE
+        } else {
+            1
+        });
+        o.pooling_max_tables_per_module = Some(limits::TABLES_PER_MODULE);
 
         // When testing, we may choose to start with MPK force-enabled to ensure
         // we use that functionality.
-        if std::env::var("WASMTIME_TEST_FORCE_MPK").is_ok() {
-            pool.memory_protection_keys(Enabled::Yes);
-        }
+        o.pooling_memory_protection_keys =
+            Some(if std::env::var("WASMTIME_TEST_FORCE_MPK").is_ok() {
+                Enabled::Yes
+            } else {
+                Enabled::No
+            });
+        o.pooling_max_memory_protection_keys = Some(2);
 
-        cfg.allocation_strategy(InstanceAllocationStrategy::Pooling(pool));
         Some(lock_pooling())
     } else {
         None
     };
+
+    // The test's configuration goes last so the test has the final say.
+    test_config.apply(&mut opts)?;
+    let mut cfg = opts.config(None)?;
 
     let mut engines = vec![(Engine::new(&cfg), "default")];
 
@@ -270,7 +224,10 @@ fn run_wast(test: &WastTest, config: WastConfig) -> wasmtime::Result<()> {
 
     for (engine, desc) in engines {
         let result = engine.and_then(|engine| {
-            let mut wast_context = WastContext::new(&engine, Async::Yes, |_store| {});
+            let opts = opts.clone();
+            let mut wast_context = WastContext::new(&engine, Async::Yes, move |store| {
+                opts.configure_store(store).unwrap();
+            });
             wast_context.generate_dwarf(true);
             wast_context.register_spectest(&SpectestConfig {
                 use_shared_memory: true,

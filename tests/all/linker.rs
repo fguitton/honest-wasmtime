@@ -6,25 +6,6 @@ use wasmtime::*;
 
 #[test]
 #[cfg_attr(miri, ignore)]
-fn link_undefined() -> Result<()> {
-    let mut store = Store::<()>::default();
-    let linker = Linker::new(store.engine());
-    let module = Module::new(store.engine(), r#"(module (import "" "" (func)))"#)?;
-    assert!(linker.instantiate(&mut store, &module).is_err());
-    let module = Module::new(store.engine(), r#"(module (import "" "" (global i32)))"#)?;
-    assert!(linker.instantiate(&mut store, &module).is_err());
-    let module = Module::new(store.engine(), r#"(module (import "" "" (memory 1)))"#)?;
-    assert!(linker.instantiate(&mut store, &module).is_err());
-    let module = Module::new(
-        store.engine(),
-        r#"(module (import "" "" (table 1 funcref)))"#,
-    )?;
-    assert!(linker.instantiate(&mut store, &module).is_err());
-    Ok(())
-}
-
-#[test]
-#[cfg_attr(miri, ignore)]
 fn test_unknown_import_error() -> Result<()> {
     let mut store = Store::<()>::default();
     let linker = Linker::new(store.engine());
@@ -73,20 +54,20 @@ fn link_twice_bad() -> Result<()> {
     assert!(linker.define(&mut store, "g", "3", global).is_err());
 
     // memories
-    let ty = MemoryType::new(1, None);
+    let ty = MemoryType::new(1, None)?;
     let memory = Memory::new(&mut store, ty)?;
     linker.define(&mut store, "m", "", memory)?;
     assert!(linker.define(&mut store, "m", "", memory).is_err());
-    let ty = MemoryType::new(2, None);
+    let ty = MemoryType::new(2, None)?;
     let memory = Memory::new(&mut store, ty)?;
     assert!(linker.define(&mut store, "m", "", memory).is_err());
 
     // tables
-    let ty = TableType::new(RefType::FUNCREF, 1, None);
+    let ty = TableType::new(RefType::FUNCREF, 1, None)?;
     let table = Table::new(&mut store, ty, Ref::Func(None))?;
     linker.define(&mut store, "t", "", table)?;
     assert!(linker.define(&mut store, "t", "", table).is_err());
-    let ty = TableType::new(RefType::FUNCREF, 2, None);
+    let ty = TableType::new(RefType::FUNCREF, 2, None)?;
     let table = Table::new(&mut store, ty, Ref::Func(None))?;
     assert!(linker.define(&mut store, "t", "", table).is_err());
     Ok(())
@@ -151,40 +132,6 @@ fn function_interposition_renamed() -> Result<()> {
     }
     let instance = linker.instantiate(&mut store, &module)?;
     let func = instance.get_func(&mut store, "export").unwrap();
-    let func = func.typed::<(), i32>(&store)?;
-    assert_eq!(func.call(&mut store, ())?, 112);
-    Ok(())
-}
-
-// Similar to `function_interposition`, but use `Linker::instance` instead of
-// `Linker::define`.
-#[test]
-#[cfg_attr(miri, ignore)]
-fn module_interposition() -> Result<()> {
-    let mut store = Store::<()>::default();
-    let mut linker = Linker::new(store.engine());
-    linker.allow_shadowing(true);
-    let mut module = Module::new(
-        store.engine(),
-        r#"(module (func (export "export") (result i32) (i32.const 7)))"#,
-    )?;
-    for _ in 0..4 {
-        let instance = linker.instantiate(&mut store, &module)?;
-        linker.instance(&mut store, "instance", instance)?;
-        module = Module::new(
-            store.engine(),
-            r#"(module
-                (import "instance" "export" (func (result i32)))
-                (func (export "export") (result i32) (i32.mul (call 0) (i32.const 2)))
-            )"#,
-        )?;
-    }
-    let instance = linker.instantiate(&mut store, &module)?;
-    let func = instance
-        .get_export(&mut store, "export")
-        .unwrap()
-        .into_func()
-        .unwrap();
     let func = func.typed::<(), i32>(&store)?;
     assert_eq!(func.call(&mut store, ())?, 112);
     Ok(())
@@ -754,7 +701,7 @@ fn linker_defines_table_subtype_err() -> Result<()> {
     let mut linker = Linker::new(&engine);
     let t = Table::new(
         &mut store,
-        TableType::new(RefType::FUNCREF, 0, None),
+        TableType::new(RefType::FUNCREF, 0, None)?,
         Ref::Func(None),
     )?;
     linker.define(&store, "env", "t", t)?;
@@ -765,7 +712,7 @@ fn linker_defines_table_subtype_err() -> Result<()> {
     let mut linker = Linker::new(&engine);
     let t = Table::new(
         &mut store,
-        TableType::new(RefType::NULLFUNCREF, 0, None),
+        TableType::new(RefType::NULLFUNCREF, 0, None)?,
         Ref::Func(None),
     )?;
     linker.define(&store, "env", "t", t)?;
@@ -806,5 +753,28 @@ fn linker_clone_drop_original_then_instantiate() -> Result<()> {
     let instance = clone.instantiate(&mut store, &module)?;
     let f = instance.get_typed_func::<(), i32>(&mut store, "run")?;
     assert_eq!(f.call(&mut store, ())?, 42);
+    Ok(())
+}
+
+// Usage of a `Linker` with items from a `Store` that has been dropped is a bit
+// non-deterministic. This could panic or spuriously accept the wrong items
+// during type-checking, but no matter what instantiation in a different store
+// MUST always fail. This test might need updating over time to match precise
+// behavior, but no matter what the instantiation cannot succeed.
+#[test]
+#[cfg_attr(miri, ignore)]
+fn linker_outlives_store_of_its_definitions() -> Result<()> {
+    let engine = Engine::default();
+    let mut linker = Linker::<()>::new(&engine);
+    {
+        let mut store = Store::new(&engine, ());
+        let ty = FuncType::new(&engine, [ValType::I32], []);
+        let f = Func::new(&mut store, ty, |_, _, _| Ok(()));
+        linker.define(&store, "a", "x", f)?;
+    }
+
+    let module = Module::new(&engine, r#"(module (import "a" "x" (func)))"#)?;
+    let mut store = Store::new(&engine, ());
+    assert!(linker.instantiate(&mut store, &module).is_err());
     Ok(())
 }

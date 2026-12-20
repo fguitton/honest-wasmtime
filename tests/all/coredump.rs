@@ -136,7 +136,7 @@ fn coredump_has_host_globals_and_memory() -> Result<()> {
     let mut store = Store::<()>::new(&engine, ());
     let mut linker = Linker::new(&engine);
 
-    let memory = Memory::new(&mut store, MemoryType::new(1, None))?;
+    let memory = Memory::new(&mut store, MemoryType::new(1, None)?)?;
     linker.define(&mut store, "memory", "memory", memory)?;
 
     let global = Global::new(
@@ -202,6 +202,72 @@ fn coredump_has_defined_globals_and_memory() -> Result<()> {
 
 #[test]
 #[cfg_attr(miri, ignore)]
+fn coredump_with_custom_page_size_and_partial_chunk() -> Result<()> {
+    let mut config = Config::default();
+    config.coredump_on_trap(true);
+    config.wasm_custom_page_sizes(true);
+    let engine = Engine::new(&config)?;
+
+    // Core dump serialization uses 4096-byte chunks. This 5000-byte memory
+    // has a partial tail with non-zero data that must not be dropped.
+    let module = Module::new(
+        &engine,
+        r#"
+            (module
+                (memory 5000 (pagesize 1))
+                (data (i32.const 4999) "\2a")
+                (func (export "a") unreachable)
+            )
+        "#,
+    )?;
+    let mut store = Store::<()>::new(&engine, ());
+    let instance = Instance::new(&mut store, &module, &[])?;
+    let a_func = instance.get_typed_func::<(), ()>(&mut store, "a")?;
+    let err = a_func.call(&mut store, ()).unwrap_err();
+    let core_dump = err.downcast_ref::<WasmCoreDump>().unwrap();
+    assert_eq!(core_dump.memories().len(), 1);
+    let bytes = core_dump.serialize(&mut store, "custom-page-size");
+
+    let mut memory_types = vec![];
+    let mut saw_tail_byte = false;
+    for payload in wasmparser::Parser::new(0).parse_all(&bytes) {
+        match payload? {
+            wasmparser::Payload::MemorySection(s) => {
+                for ty in s {
+                    memory_types.push(ty?);
+                }
+            }
+            wasmparser::Payload::DataSection(s) => {
+                for data in s {
+                    let data = data?;
+                    let wasmparser::DataKind::Active { offset_expr, .. } = data.kind else {
+                        continue;
+                    };
+                    let mut ops = offset_expr.get_operators_reader();
+                    let wasmparser::Operator::I32Const { value } = ops.read()? else {
+                        panic!("unexpected data segment offset expression");
+                    };
+                    let start = usize::try_from(value).unwrap();
+                    if (start..start + data.data.len()).contains(&4999) {
+                        assert_eq!(data.data[4999 - start], 0x2a);
+                        saw_tail_byte = true;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    assert!(saw_tail_byte, "data in the final partial chunk was dropped");
+    assert_eq!(memory_types.len(), 1);
+    assert_eq!(memory_types[0].page_size_log2, Some(0));
+    assert_eq!(memory_types[0].initial, 5000);
+
+    Ok(())
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
 fn multiple_globals_memories_and_instances() -> Result<()> {
     let mut config = Config::default();
     config.wasm_multi_memory(true);
@@ -210,7 +276,7 @@ fn multiple_globals_memories_and_instances() -> Result<()> {
     let mut store = Store::<()>::new(&engine, ());
     let mut linker = Linker::new(&engine);
 
-    let memory = Memory::new(&mut store, MemoryType::new(1, None))?;
+    let memory = Memory::new(&mut store, MemoryType::new(1, None)?)?;
     linker.define(&mut store, "host", "memory", memory)?;
 
     let global = Global::new(
@@ -290,6 +356,55 @@ fn core_dump_with_shared_memory() -> Result<()> {
             assert_eq!(s.count(), 0);
         }
     }
+
+    Ok(())
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn coredump_with_composed_component_adapters() -> Result<()> {
+    use wasmtime::component::{Component, Linker};
+
+    let mut config = Config::new();
+    config.coredump_on_trap(true);
+    let engine = Engine::new(&config)?;
+    let component = Component::new(
+        &engine,
+        r#"
+            (component
+              (component $A
+                (core module $m
+                  (func (export "f") (param i32) (result i32) unreachable)
+                )
+                (core instance $i (instantiate $m))
+                (func (export "f") (param "x" u32) (result u32)
+                  (canon lift (core func $i "f")))
+              )
+              (component $B
+                (import "f" (func $f (param "x" u32) (result u32)))
+                (core func $fl (canon lower (func $f)))
+                (core module $m
+                  (import "" "f" (func $f (param i32) (result i32)))
+                  (func (export "run") (call $f (i32.const 1)) drop)
+                )
+                (core instance $i (instantiate $m
+                  (with "" (instance (export "f" (func $fl))))))
+                (func (export "run") (canon lift (core func $i "run")))
+              )
+              (instance $a (instantiate $A))
+              (instance $b (instantiate $B (with "f" (func $a "f"))))
+              (func (export "run") (alias export $b "run"))
+            )
+        "#,
+    )?;
+    let mut store = Store::new(&engine, ());
+    let instance = Linker::new(&engine).instantiate(&mut store, &component)?;
+    let run = instance.get_typed_func::<(), ()>(&mut store, "run")?;
+
+    let err = run.call(&mut store, ()).unwrap_err();
+    let coredump = err.downcast_ref::<WasmCoreDump>().unwrap();
+    let bytes = coredump.serialize(&mut store, "composed-component-adapters");
+    wasmparser::Validator::new().validate_all(&bytes)?;
 
     Ok(())
 }

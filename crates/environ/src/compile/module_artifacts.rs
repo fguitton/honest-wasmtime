@@ -186,14 +186,14 @@ impl<'a> ObjectBuilder<'a> {
 
         Ok(CompiledModuleInfo {
             module,
-            func_names,
+            func_names: func_names.into(),
             meta: Metadata {
                 has_unparsed_debuginfo,
                 code_section_offset: debuginfo.wasm_file.code_section_offset,
                 has_wasm_debuginfo: self.tunables.parse_wasm_debuginfo,
-                dwarf,
+                dwarf: dwarf.into(),
             },
-            checksum: WasmChecksum::from_binary(wasm, self.tunables.recording),
+            checksum: WasmChecksum::from_binary(wasm, self.tunables.rr.is_some()),
         })
     }
 
@@ -284,22 +284,14 @@ impl FinishedObject for Vec<u8> {
         struct ObjectVec(Vec<u8>);
 
         impl WritableBuffer for ObjectVec {
-            fn len(&self) -> usize {
-                self.0.len()
-            }
-
-            fn reserve(&mut self, additional: usize) -> Result<(), ()> {
+            fn reserve(&mut self, additional: u64) -> Result<(), ()> {
                 assert_eq!(self.0.len(), 0, "cannot reserve twice");
-                self.0 = Vec::with_capacity(additional);
+                self.0 = Vec::with_capacity(additional as usize);
                 Ok(())
             }
 
-            fn resize(&mut self, new_len: usize) {
-                if new_len <= self.0.len() {
-                    self.0.truncate(new_len)
-                } else {
-                    self.0.extend(vec![0; new_len - self.0.len()])
-                }
+            fn write_zeros(&mut self, additional: u64) {
+                self.0.extend(vec![0; additional as usize])
             }
 
             fn write_bytes(&mut self, val: &[u8]) {

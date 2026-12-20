@@ -531,11 +531,11 @@ impl ABIMachineSpec for S390xMachineDeps {
         }
     }
 
-    fn gen_args(args: Vec<ArgPair>) -> Inst {
+    fn gen_args(args: Box<[ArgPair]>) -> Inst {
         Inst::Args { args }
     }
 
-    fn gen_rets(rets: Vec<RetPair>) -> Inst {
+    fn gen_rets(rets: Box<[RetPair]>) -> Inst {
         Inst::Rets { rets }
     }
 
@@ -974,6 +974,7 @@ impl ABIMachineSpec for S390xMachineDeps {
     fn get_ext_mode(
         _call_conv: isa::CallConv,
         specified: ir::ArgumentExtension,
+        _location: ABIArgLocation,
     ) -> ir::ArgumentExtension {
         specified
     }
@@ -1147,7 +1148,7 @@ impl S390xMachineDeps {
         };
 
         // Helper routine to allocate a temp register for ty.
-        let temp_reg = |ty| match Inst::rc_for_type(ty).unwrap() {
+        let temp_reg = |ty| match Inst::rc_for_type(&ty).unwrap() {
             (&[RegClass::Int], _) => writable_gpr(0),
             (&[RegClass::Float], _) => writable_vr(1),
             _ => unreachable!(),

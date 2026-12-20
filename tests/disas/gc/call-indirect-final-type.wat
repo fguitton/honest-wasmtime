@@ -16,22 +16,22 @@
     (return_call_indirect (type $f) (local.get 0) (local.get 1)))
 )
 ;; function u0:0(i64 vmctx, i64, i32, i32) -> i32 tail {
-;;     region0 = 112 ""
-;;     region1 = 90 ""
-;;     region2 = 123 ""
-;;     region3 = 34 ""
-;;     region4 = 10 ""
-;;     region5 = 219 ""
-;;     region6 = 38 ""
-;;     region7 = 249 ""
-;;     region8 = 12 ""
-;;     region9 = 70 ""
+;;     region0 = 123 ""
+;;     region1 = 25 ""
+;;     region2 = 93 ""
+;;     region3 = 211 ""
+;;     region4 = 117 ""
+;;     region5 = 130 ""
+;;     region6 = 134 ""
+;;     region7 = 160 ""
+;;     region8 = 120 ""
+;;     region9 = 100 ""
 ;;     gv0 = vmctx
 ;;     gv1 = load.i64 notrap aligned readonly can_move region0 gv0+8
-;;     gv2 = load.i64 notrap aligned region1 gv1+24
+;;     gv2 = load.i64 notrap aligned region1 gv1+16
 ;;     sig0 = (i64 vmctx, i64, i32) -> i32 tail
 ;;     sig1 = (i64 vmctx, i32, i64) -> i64 tail
-;;     fn0 = colocated u805306368:7 sig1
+;;     fn0 = colocated u805306368:6 sig1
 ;;     stack_limit = gv2
 ;;
 ;;                                 block0(v0: i64, v1: i64, v2: i32, v3: i32):
@@ -71,22 +71,22 @@
 ;; }
 ;;
 ;; function u0:1(i64 vmctx, i64, i32, i32) -> i32 tail {
-;;     region0 = 112 ""
-;;     region1 = 90 ""
-;;     region2 = 123 ""
-;;     region3 = 34 ""
-;;     region4 = 10 ""
-;;     region5 = 219 ""
-;;     region6 = 38 ""
-;;     region7 = 249 ""
-;;     region8 = 12 ""
-;;     region9 = 70 ""
+;;     region0 = 123 ""
+;;     region1 = 25 ""
+;;     region2 = 93 ""
+;;     region3 = 211 ""
+;;     region4 = 117 ""
+;;     region5 = 130 ""
+;;     region6 = 134 ""
+;;     region7 = 160 ""
+;;     region8 = 120 ""
+;;     region9 = 100 ""
 ;;     gv0 = vmctx
 ;;     gv1 = load.i64 notrap aligned readonly can_move region0 gv0+8
-;;     gv2 = load.i64 notrap aligned region1 gv1+24
+;;     gv2 = load.i64 notrap aligned region1 gv1+16
 ;;     sig0 = (i64 vmctx, i64, i32) -> i32 tail
 ;;     sig1 = (i64 vmctx, i32, i64) -> i64 tail
-;;     fn0 = colocated u805306368:7 sig1
+;;     fn0 = colocated u805306368:6 sig1
 ;;     stack_limit = gv2
 ;;
 ;;                                 block0(v0: i64, v1: i64, v2: i32, v3: i32):

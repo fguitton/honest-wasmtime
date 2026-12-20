@@ -6,7 +6,7 @@ use crate::code::ModuleWithCode;
 use crate::module::ModuleRegistry;
 use crate::prelude::*;
 use crate::runtime::vm::export::{Export, ExportMemory};
-use crate::runtime::vm::memory::{Memory, RuntimeMemoryCreator};
+use crate::runtime::vm::memory::Memory;
 use crate::runtime::vm::table::{Table, TableElementType};
 use crate::runtime::vm::vmcontext::{
     VMBuiltinFunctionsArray, VMContext, VMFuncRef, VMFunctionImport, VMGlobalDefinition,
@@ -14,8 +14,8 @@ use crate::runtime::vm::vmcontext::{
     VMTableDefinition, VMTableImport, VMTagDefinition, VMTagImport,
 };
 use crate::runtime::vm::{
-    GcStore, HostResult, Imports, ModuleRuntimeInfo, SendSyncPtr, VMGcRef, VMGlobalKind, VMStore,
-    VMStoreRawPtr, VmPtr, VmSafe, WasmFault, catch_unwind_and_record_trap,
+    GcStore, HostResult, Imports, ModuleRuntimeInfo, SendSyncPtr, UncaughtException, VMGcRef,
+    VMGlobalKind, VMStore, VMStoreRawPtr, VmPtr, VmSafe, WasmFault, catch_unwind_and_record_trap,
 };
 use crate::store::{InstanceId, StoreId, StoreInstanceId, StoreOpaque, StoreResourceLimiter};
 use crate::vm::{VMWasmCallFunction, ValRaw};
@@ -316,6 +316,11 @@ impl Instance {
     /// wasm-provided value and this is the first function called after entering
     /// the host. Otherwise this could unsafely alias the store with a mutable
     /// pointer, for example.
+    ///
+    /// Additionally this can only be invoked in a situation where it's suitable
+    /// to suspend a fiber computation (e.g. on a fiber and only `Send` local
+    /// variables) because async hooks like limiters and call hooks may be
+    /// invoked.
     #[inline]
     pub(crate) unsafe fn enter_host_from_wasm<R>(
         vmctx: NonNull<VMContext>,
@@ -337,7 +342,14 @@ impl Instance {
 
         // Thread the `store` and `instance` through panic/trap infrastructure
         // back into `f`.
-        catch_unwind_and_record_trap(store, |store| f(store, instance))
+        //
+        // SAFETY: the safety requirement of `catch_unwind_and_record_trap` is
+        // additionally a requirement of this function itself.
+        unsafe {
+            catch_unwind_and_record_trap(store, UncaughtException::Propagate, |store| {
+                f(store, instance)
+            })
+        }
     }
 
     /// Converts the provided `*mut VMContext` to an `Instance` pointer and
@@ -418,32 +430,32 @@ impl Instance {
 
     /// Return the indexed `VMFunctionImport`.
     fn imported_function(&self, index: FuncIndex) -> &VMFunctionImport {
-        unsafe { self.vmctx_plus_offset(self.offsets().vmctx_vmfunction_import(index)) }
+        unsafe { self.vmctx_plus_offset(self.offsets().imported_functions().at(index)) }
     }
 
     /// Return the index `VMTableImport`.
     fn imported_table(&self, index: TableIndex) -> &VMTableImport {
-        unsafe { self.vmctx_plus_offset(self.offsets().vmctx_vmtable_import(index)) }
+        unsafe { self.vmctx_plus_offset(self.offsets().imported_tables().at(index)) }
     }
 
     /// Return the indexed `VMMemoryImport`.
     fn imported_memory(&self, index: MemoryIndex) -> &VMMemoryImport {
-        unsafe { self.vmctx_plus_offset(self.offsets().vmctx_vmmemory_import(index)) }
+        unsafe { self.vmctx_plus_offset(self.offsets().imported_memories().at(index)) }
     }
 
     /// Return the indexed `VMGlobalImport`.
     fn imported_global(&self, index: GlobalIndex) -> &VMGlobalImport {
-        unsafe { self.vmctx_plus_offset(self.offsets().vmctx_vmglobal_import(index)) }
+        unsafe { self.vmctx_plus_offset(self.offsets().imported_globals().at(index)) }
     }
 
     /// Return the indexed `VMTagImport`.
     fn imported_tag(&self, index: TagIndex) -> &VMTagImport {
-        unsafe { self.vmctx_plus_offset(self.offsets().vmctx_vmtag_import(index)) }
+        unsafe { self.vmctx_plus_offset(self.offsets().imported_tags().at(index)) }
     }
 
     /// Return the indexed `VMTagDefinition`.
     pub fn tag_ptr(&self, index: DefinedTagIndex) -> NonNull<VMTagDefinition> {
-        unsafe { self.vmctx_plus_offset_raw(self.offsets().vmctx_vmtag_definition(index)) }
+        unsafe { self.vmctx_plus_offset_raw(self.offsets().tags().at(index)) }
     }
 
     /// Return the indexed `VMTableDefinition`.
@@ -461,7 +473,7 @@ impl Instance {
     /// Return a pointer to the `index`'th table within this instance, stored
     /// in vmctx memory.
     pub fn table_ptr(&self, index: DefinedTableIndex) -> NonNull<VMTableDefinition> {
-        unsafe { self.vmctx_plus_offset_raw(self.offsets().vmctx_vmtable_definition(index)) }
+        unsafe { self.vmctx_plus_offset_raw(self.offsets().tables().at(index)) }
     }
 
     /// Get a locally defined or imported memory.
@@ -496,14 +508,14 @@ impl Instance {
     #[inline]
     pub fn memory_ptr(&self, index: DefinedMemoryIndex) -> NonNull<VMMemoryDefinition> {
         unsafe {
-            self.vmctx_plus_offset::<VmPtr<_>>(self.offsets().vmctx_vmmemory_pointer(index))
+            self.vmctx_plus_offset::<VmPtr<_>>(self.offsets().memories().at(index))
                 .as_non_null()
         }
     }
 
     /// Return the indexed `VMGlobalDefinition`.
     pub fn global_ptr(&self, index: DefinedGlobalIndex) -> NonNull<VMGlobalDefinition> {
-        unsafe { self.vmctx_plus_offset_raw(self.offsets().vmctx_vmglobal_definition(index)) }
+        unsafe { self.vmctx_plus_offset_raw(self.offsets().globals().at(index)) }
     }
 
     /// Get all globals within this instance.
@@ -538,19 +550,19 @@ impl Instance {
     /// Return a pointer to the interrupts structure
     #[inline]
     pub fn vm_store_context(&self) -> NonNull<Option<VmPtr<VMStoreContext>>> {
-        unsafe { self.vmctx_plus_offset_raw(self.offsets().ptr.vmctx_store_context()) }
+        unsafe { self.vmctx_plus_offset_raw(self.offsets().ptr.vmctx().store_context()) }
     }
 
     /// Return a pointer to the global epoch counter used by this instance.
     #[cfg(target_has_atomic = "64")]
     pub fn epoch_ptr(self: Pin<&mut Self>) -> &mut Option<VmPtr<AtomicU64>> {
-        let offset = self.offsets().ptr.vmctx_epoch_ptr();
+        let offset = self.offsets().ptr.vmctx().epoch_ptr();
         unsafe { self.vmctx_plus_offset_mut(offset) }
     }
 
     /// Return a pointer to the collector-specific heap data.
     pub fn gc_heap_data(self: Pin<&mut Self>) -> &mut Option<VmPtr<u8>> {
-        let offset = self.offsets().ptr.vmctx_gc_heap_data();
+        let offset = self.offsets().ptr.vmctx().gc_heap_data();
         unsafe { self.vmctx_plus_offset_mut(offset) }
     }
 
@@ -577,7 +589,8 @@ impl Instance {
 
     unsafe fn set_gc_heap(self: Pin<&mut Self>, gc_store: Option<&GcStore>) {
         if let Some(gc_store) = gc_store {
-            *self.gc_heap_data() = Some(unsafe { gc_store.gc_heap.vmctx_gc_heap_data().into() });
+            *self.gc_heap_data() =
+                Some(unsafe { gc_store.gc_heap.get().vmctx_gc_heap_data().into() });
         } else {
             *self.gc_heap_data() = None;
         }
@@ -744,20 +757,6 @@ impl Instance {
                     index,
                 )
             }
-            #[cfg(feature = "component-model")]
-            VMGlobalKind::TaskMayBlock => {
-                // SAFETY: validity of this `&Instance` means validity of its
-                // imports meaning we can read the id of the vmctx within.
-                let id = unsafe {
-                    let vmctx = super::component::VMComponentContext::from_opaque(
-                        import.vmctx.unwrap().as_non_null(),
-                    );
-                    super::component::ComponentInstance::vmctx_instance_id(vmctx)
-                };
-                crate::Global::from_task_may_block(
-                    crate::component::store::StoreComponentInstanceId::new(store, id),
-                )
-            }
         }
     }
 
@@ -808,25 +807,36 @@ impl Instance {
         result
     }
 
-    /// Performs a grow operation on the `table_index` specified using `grow`.
-    ///
-    /// This will handle updating the VMTableDefinition internally as necessary.
+    /// Same as [`Table::grow_check`] for the defined table `table_index`.
+    pub(crate) async fn defined_table_grow_check(
+        self: Pin<&mut Self>,
+        table_index: DefinedTableIndex,
+        limiter: Option<&mut StoreResourceLimiter<'_>>,
+        amt: u64,
+    ) -> Result<Option<usize>> {
+        self.get_defined_table(table_index)
+            .grow_check(limiter, amt)
+            .await
+    }
+
+    /// Same as [`Table::grow_unchecked`] for the defined table `table_index`,
+    /// additionally updating this instance's `VMContext`.
     ///
     /// # Safety
     ///
     /// This function requires that the caller, on success, fills in the table
     /// elements with an appropriately typed value.
-    pub(crate) async unsafe fn defined_table_grow(
+    pub(crate) unsafe fn defined_table_grow_unchecked(
         mut self: Pin<&mut Self>,
         table_index: DefinedTableIndex,
         limiter: Option<&mut StoreResourceLimiter<'_>>,
-        amt: u64,
+        new_size: usize,
     ) -> Result<Option<usize>> {
         let table = self.as_mut().get_defined_table(table_index);
         // SAFETY: updating the `VMContext` table pointers and such is done
         // below, and the responsibility of filling in the new table elements
         // is forwarded to the caller.
-        let result = unsafe { table.grow(limiter, amt).await? };
+        let result = unsafe { table.grow_unchecked(limiter, new_size)? };
         let element = table.vmtable();
         self.set_table(table_index, element);
         Ok(result)
@@ -841,7 +851,7 @@ impl Instance {
     }
 
     fn type_ids_array(&self) -> NonNull<VmPtr<VMSharedTypeIndex>> {
-        unsafe { self.vmctx_plus_offset_raw(self.offsets().ptr.vmctx_type_ids_array()) }
+        unsafe { self.vmctx_plus_offset_raw(self.offsets().ptr.vmctx().type_ids()) }
     }
 
     /// Get a `&VMFuncRef` for the given `FuncIndex`.
@@ -879,7 +889,7 @@ impl Instance {
         let index = module.func_index(def_index);
         let func = &module.functions[index];
         let type_index = func.signature.unwrap_engine_type_index();
-        let vmctx_offset = self.offsets().vmctx_func_ref(func.func_ref);
+        let vmctx_offset = self.offsets().func_refs().at(func.func_ref);
         let array_to_wasm_key = FuncKey::ArrayToWasmTrampoline(module.module_index, def_index);
         let wasm_key = FuncKey::DefinedWasmFunction(module.module_index, def_index);
         // SAFETY: the type/offset/keys here are all valid for the defined
@@ -906,7 +916,7 @@ impl Instance {
                 t.unwrap_engine_type_index()
             }
         };
-        let vmctx_offset = self.offsets().vmctx_startup_func_ref();
+        let vmctx_offset = self.offsets().startup_func_ref();
         let array_to_wasm_key = FuncKey::ModuleStartup(Abi::Array, module.module_index);
         let wasm_key = FuncKey::ModuleStartup(Abi::Wasm, module.module_index);
         // SAFETY: the type/offset/keys here are all valid for the module
@@ -959,6 +969,10 @@ impl Instance {
         // We arrived at this design because zeroing memory is expensive, so
         // it's better for instantiation performance if we don't have to track
         // "is-initialized" state at all!
+        //
+        // Note that this function is duplicated with compiled code generated by
+        // the `translate_ref_defined_func` method and needs to be kept in-sync
+        // with that.
 
         let module_with_code = ModuleWithCode::in_store(
             registry,
@@ -1185,7 +1199,7 @@ impl Instance {
         unsafe {
             let offsets = instance.runtime_info.offsets();
             instance
-                .vmctx_plus_offset_raw::<u32>(offsets.ptr.vmctx_magic())
+                .vmctx_plus_offset_raw::<u32>(offsets.ptr.vmctx().magic())
                 .write(VMCONTEXT_MAGIC);
         }
 
@@ -1213,7 +1227,7 @@ impl Instance {
             let ptr = BUILTINS.expose_provenance();
             let offsets = instance.runtime_info.offsets();
             instance
-                .vmctx_plus_offset_raw(offsets.ptr.vmctx_builtin_functions())
+                .vmctx_plus_offset_raw(offsets.ptr.vmctx().builtin_functions())
                 .write(VmPtr::from(ptr));
         }
 
@@ -1227,7 +1241,7 @@ impl Instance {
             ptr::copy_nonoverlapping(
                 imports.functions.as_ptr(),
                 instance
-                    .vmctx_plus_offset_raw(offsets.vmctx_imported_functions_begin())
+                    .vmctx_plus_offset_raw(offsets.imported_functions().begin())
                     .as_ptr(),
                 imports.functions.len(),
             );
@@ -1235,7 +1249,7 @@ impl Instance {
             ptr::copy_nonoverlapping(
                 imports.tables.as_ptr(),
                 instance
-                    .vmctx_plus_offset_raw(offsets.vmctx_imported_tables_begin())
+                    .vmctx_plus_offset_raw(offsets.imported_tables().begin())
                     .as_ptr(),
                 imports.tables.len(),
             );
@@ -1243,7 +1257,7 @@ impl Instance {
             ptr::copy_nonoverlapping(
                 imports.memories.as_ptr(),
                 instance
-                    .vmctx_plus_offset_raw(offsets.vmctx_imported_memories_begin())
+                    .vmctx_plus_offset_raw(offsets.imported_memories().begin())
                     .as_ptr(),
                 imports.memories.len(),
             );
@@ -1251,7 +1265,7 @@ impl Instance {
             ptr::copy_nonoverlapping(
                 imports.globals.as_ptr(),
                 instance
-                    .vmctx_plus_offset_raw(offsets.vmctx_imported_globals_begin())
+                    .vmctx_plus_offset_raw(offsets.imported_globals().begin())
                     .as_ptr(),
                 imports.globals.len(),
             );
@@ -1259,7 +1273,7 @@ impl Instance {
             ptr::copy_nonoverlapping(
                 imports.tags.as_ptr(),
                 instance
-                    .vmctx_plus_offset_raw(offsets.vmctx_imported_tags_begin())
+                    .vmctx_plus_offset_raw(offsets.imported_tags().begin())
                     .as_ptr(),
                 imports.tags.len(),
             );
@@ -1277,7 +1291,7 @@ impl Instance {
         // valid.
         unsafe {
             let offsets = instance.runtime_info.offsets();
-            let mut ptr = instance.vmctx_plus_offset_raw(offsets.vmctx_tables_begin());
+            let mut ptr = instance.vmctx_plus_offset_raw(offsets.tables().begin());
             let tables = instance.as_mut().tables_mut();
             for i in 0..module.num_defined_tables() {
                 ptr.write(tables[DefinedTableIndex::new(i)].1.vmtable());
@@ -1296,9 +1310,8 @@ impl Instance {
         // valid.
         unsafe {
             let offsets = instance.runtime_info.offsets();
-            let mut ptr = instance.vmctx_plus_offset_raw(offsets.vmctx_memories_begin());
-            let mut owned_ptr =
-                instance.vmctx_plus_offset_raw(offsets.vmctx_owned_memories_begin());
+            let mut ptr = instance.vmctx_plus_offset_raw(offsets.memories().begin());
+            let mut owned_ptr = instance.vmctx_plus_offset_raw(offsets.owned_memories().begin());
             let memories = instance.as_mut().memories_mut();
             for i in 0..module.num_defined_memories() {
                 let defined_memory_index = DefinedMemoryIndex::new(i);
@@ -1316,6 +1329,35 @@ impl Instance {
                     owned_ptr = owned_ptr.add(1);
                 }
                 ptr = ptr.add(1);
+            }
+        }
+
+        // If this module's code checks memory shadows, point to each memory's
+        // watchpoint shadow, if it has one. An imported memory's shadow
+        // belongs to the instance that defines it.
+        if module.has_shadow_memories {
+            // SAFETY: the imports were written above and refer to live
+            // instances.
+            unsafe {
+                let offsets = instance.runtime_info.offsets();
+                let mut ptr = instance.vmctx_plus_offset_raw::<VmPtr<VMMemoryDefinition>>(
+                    offsets.shadow_memories().begin(),
+                );
+                for i in 0..module.memories.len() {
+                    let index = MemoryIndex::new(i);
+                    let memory = match module.defined_memory_index(index) {
+                        Some(def_index) => instance.get_defined_memory(def_index),
+                        None => {
+                            let import = instance.imported_memory(index);
+                            instance
+                                .sibling_vmctx(import.vmctx.as_non_null())
+                                .get_defined_memory(import.index)
+                        }
+                    };
+                    let shadow = memory.shadow().map(|s| s.vmmemory_ptr());
+                    ptr.write(VmPtr::from(shadow.unwrap_or(NonNull::dangling())));
+                    ptr = ptr.add(1);
+                }
             }
         }
 
@@ -1338,10 +1380,10 @@ impl Instance {
             for (index, val) in module.global_initializers.iter() {
                 let mut def = VMGlobalDefinition::new();
                 match val {
-                    GlobalConstValue::I32(i) => *def.as_i32_mut() = *i,
-                    GlobalConstValue::I64(i) => *def.as_i64_mut() = *i,
-                    GlobalConstValue::F32(i) => *def.as_f32_bits_mut() = *i,
-                    GlobalConstValue::F64(i) => *def.as_f64_bits_mut() = *i,
+                    GlobalConstValue::I32(i) => def.set_i32(*i),
+                    GlobalConstValue::I64(i) => def.set_i64(*i),
+                    GlobalConstValue::F32(i) => def.set_f32_bits(*i),
+                    GlobalConstValue::F64(i) => def.set_f64_bits(*i),
                     GlobalConstValue::V128(i) => def.set_u128(*i),
                 }
                 instance.global_ptr(*index).write(def);
@@ -1355,7 +1397,7 @@ impl Instance {
         // valid.
         unsafe {
             let offsets = instance.runtime_info.offsets();
-            let mut ptr = instance.vmctx_plus_offset_raw(offsets.vmctx_tags_begin());
+            let mut ptr = instance.vmctx_plus_offset_raw(offsets.tags().begin());
             for i in 0..module.num_defined_tags() {
                 let defined_index = DefinedTagIndex::new(i);
                 let tag_index = module.tag_index(defined_index);
@@ -1375,9 +1417,8 @@ impl Instance {
         unsafe {
             let offsets = instance.runtime_info.offsets();
             let mut lengths =
-                instance.vmctx_plus_offset_raw(offsets.vmctx_runtime_data_lengths_begin());
-            let mut bases =
-                instance.vmctx_plus_offset_raw(offsets.vmctx_runtime_data_bases_begin());
+                instance.vmctx_plus_offset_raw(offsets.runtime_data_lengths().begin());
+            let mut bases = instance.vmctx_plus_offset_raw(offsets.runtime_data_bases().begin());
             for i in module.runtime_data.keys() {
                 let data = instance.runtime_data(i);
                 lengths.write(u32::try_from(data.len()).unwrap());
@@ -1408,10 +1449,10 @@ impl Instance {
                     let offsets = instance.runtime_info.offsets();
                     unsafe {
                         instance
-                            .vmctx_plus_offset_raw(offsets.vmctx_runtime_data_length(*data))
+                            .vmctx_plus_offset_raw(offsets.runtime_data_lengths().at(*data))
                             .write(0u32);
                         instance
-                            .vmctx_plus_offset_raw(offsets.vmctx_runtime_data_base(*data))
+                            .vmctx_plus_offset_raw(offsets.runtime_data_bases().at(*data))
                             .write(0usize);
                     }
                 }
@@ -1498,6 +1539,17 @@ impl Instance {
             EntityIndex::Function(i) => {
                 Export::Function(unsafe { self.get_exported_func(registry, store, i) })
             }
+            _ => self.get_export_by_index(store, export).unwrap(),
+        }
+    }
+
+    /// Like `get_export_by_index_mut`, but with only shared access to the
+    /// instance, so it returns `None` for functions: looking up a function
+    /// may need to lazily initialize its `VMFuncRef`, which needs mutable
+    /// access.
+    pub fn get_export_by_index(&self, store: StoreId, export: EntityIndex) -> Option<Export> {
+        Some(match export {
+            EntityIndex::Function(_) => return None,
             EntityIndex::Global(i) => Export::Global(self.get_exported_global(store, i)),
             EntityIndex::Table(i) => Export::Table(self.get_exported_table(store, i)),
             EntityIndex::Memory(i) => match self.get_exported_memory(store, i) {
@@ -1505,7 +1557,7 @@ impl Instance {
                 ExportMemory::Shared(m, i) => Export::SharedMemory(m, i),
             },
             EntityIndex::Tag(i) => Export::Tag(self.get_exported_tag(store, i)),
-        }
+        })
     }
 
     fn store_mut(self: Pin<&mut Self>) -> &mut Option<VMStoreRawPtr> {

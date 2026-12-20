@@ -15,8 +15,6 @@ macro_rules! foreach_builtin_function {
             passive_elem_segment_base(vmctx: vmctx, elem: u32) -> pointer;
             // Guts of `elem.drop` for passive data segments.
             passive_elem_segment_drop(vmctx: vmctx, elem: u32) -> bool;
-            // Returns a value for wasm's `ref.func` instruction.
-            ref_func(vmctx: vmctx, func: u32) -> pointer;
             // Returns a table entry after lazily initializing it.
             table_get_lazy_init_func_ref(vmctx: vmctx, table: u32, index: u64) -> pointer;
             // Grows `table` by `delta` elements, returning the destination
@@ -121,7 +119,6 @@ macro_rules! foreach_builtin_function {
 
             // Returns whether `actual_engine_type` is a subtype of
             // `expected_engine_type`.
-            #[cfg(feature = "gc")]
             is_subtype(
                 vmctx: vmctx,
                 actual_engine_type: u32,
@@ -168,7 +165,7 @@ macro_rules! foreach_builtin_function {
 
             // Creates a new continuation from a funcref.
             #[cfg(feature = "stack-switching")]
-            cont_new(vmctx: vmctx, r: pointer, param_count: u32, result_count: u32) -> pointer;
+            cont_new(vmctx: vmctx, r: pointer, param_count: u32, result_count: u32, gc_refs: u32) -> pointer;
 
             // Return the instance ID for a given vmctx.
             #[cfg(feature = "gc")]
@@ -184,6 +181,51 @@ macro_rules! foreach_builtin_function {
 
             // Process a debug breakpoint.
             breakpoint(vmctx: vmctx) -> bool;
+
+            // Intern a continuation reference into the GC heap's side table.
+            #[cfg(all(feature = "gc", feature = "stack-switching"))]
+            intern_contref_for_gc_heap(
+                vmctx: vmctx,
+                contref: pointer,
+                revision: pointer
+            ) -> u64;
+
+            // Resolve an interned continuation-reference ID and write its
+            // pointer and revision witness to `result`.
+            #[cfg(all(feature = "gc", feature = "stack-switching"))]
+            get_interned_contref(
+                vmctx: vmctx,
+                contref_id: u32,
+                result: pointer
+            ) -> bool;
+
+            // Helpers used around stack switch instructions in
+            // ASan-instrumented builds.
+            #[cfg(feature = "stack-switching")]
+            asan_start_switch_fiber(
+                vmctx: vmctx,
+                fake_stack_save: pointer,
+                source_csi: pointer,
+                target_csi: pointer
+            );
+            #[cfg(feature = "stack-switching")]
+            asan_finish_switch_fiber(vmctx: vmctx, fake_stack: pointer, current_csi: pointer);
+
+            // Handles a store of `len` bytes, whose bits are `lo` and `hi`, to
+            // watched bytes of a linear memory, before the store.
+            memory_watch_store(vmctx: vmctx, memory: u32, addr: u64, len: u32, lo: u64, hi: u64) -> bool;
+            // Handles a bulk write (`memory.{fill,copy,init}`) of `len` bytes
+            // to a linear memory, before it, if any of the bytes are watched.
+            memory_watch_range(vmctx: vmctx, memory: u32, addr: u64, len: u64) -> bool;
+            // Records a call to `func` (a `VMFuncRef`) with the arguments in
+            // `values`, where `kind` is a `RrCallKind`. Returns the call's
+            // 32-bit ID for `rr_leave`, zero-extended, which is `u32::MAX` if
+            // the call is not recorded; or `u64::MAX` if recording failed.
+            rr_enter(vmctx: vmctx, func: pointer, values: pointer, kind: u8) -> u64;
+            // Records the return of call `call` from `rr_enter`, with the
+            // results in `values` if `succeeded`, or otherwise the error
+            // that is being raised.
+            rr_leave(vmctx: vmctx, call: u32, values: pointer, kind: u8, succeeded: u8) -> bool;
         }
     };
 }
@@ -224,6 +266,15 @@ macro_rules! declare_builtin_index {
             $for_each_builtin!(define_ctor_name);
 
             $for_each_builtin!(declare_builtin_index_constructors);
+        }
+
+        // Builtins are reached by indexing the array of function pointers that
+        // a vmctx points at.
+        impl $crate::VmctxArrayIndex for $index_name {
+            #[inline]
+            fn vmctx_array_index(self) -> u32 {
+                self.index()
+            }
         }
 
         #[cfg(test)]
@@ -388,10 +439,13 @@ impl BuiltinFunctionIndex {
             // Failure here indicates GC heap corruption.
             (@get get_interned_func_ref pointer) => (TrapSentinel::NegativeOne);
 
+            // Call IDs are 32-bit, so a 64-bit -1 indicates a failed recording.
+            (@get rr_enter u64) => (TrapSentinel::NegativeOne);
+
             // These libcalls can't trap
-            (@get ref_func pointer) => (return None);
             (@get table_get_lazy_init_func_ref pointer) => (return None);
             (@get intern_func_ref_for_gc_heap u64) => (return None);
+            (@get intern_contref_for_gc_heap u64) => (return None);
             (@get is_subtype u32) => (return None);
             (@get ceil_f32 f32) => (return None);
             (@get ceil_f64 f64) => (return None);
@@ -422,5 +476,27 @@ impl BuiltinFunctionIndex {
         }
 
         foreach_builtin_function!(trap_sentinel)
+    }
+}
+
+/// The kind of a call across the host/Wasm boundary that the `rr_enter` and
+/// `rr_leave` builtins record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum RrCallKind {
+    /// The host calls a Wasm function.
+    HostToWasm = 0,
+    /// Wasm calls a host function.
+    WasmToHost = 1,
+}
+
+impl RrCallKind {
+    /// Decodes the representation that compiled code passes to builtins.
+    pub fn from_u8(kind: u8) -> Option<Self> {
+        match kind {
+            0 => Some(Self::HostToWasm),
+            1 => Some(Self::WasmToHost),
+            _ => None,
+        }
     }
 }

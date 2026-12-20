@@ -7,12 +7,14 @@ pub use self::vm_host_func_context::VMArrayCallHostFuncContext;
 use crate::prelude::*;
 use crate::runtime::vm::{InterpreterRef, VMGcRef, VmPtr, VmSafe, f32x4, f64x2, i8x16};
 use crate::store::StoreOpaque;
-use crate::vm::stack_switching::VMStackChain;
+use crate::vm::stack_switching::{VMContinuationStack, VMStackChain, VMStackState};
 use core::cell::UnsafeCell;
 use core::ffi::c_void;
 use core::fmt;
-use core::marker;
-use core::mem::{self, MaybeUninit};
+use core::marker::{self, PhantomPinned};
+use core::mem::{self, ManuallyDrop, MaybeUninit};
+#[cfg(feature = "gc-null")]
+use core::num::NonZeroU32;
 use core::ops::Range;
 use core::ptr::{self, NonNull};
 use core::sync::atomic::{AtomicUsize, Ordering};
@@ -67,32 +69,8 @@ pub struct VMArrayCallFunction(VMFunctionBody);
 #[repr(transparent)]
 pub struct VMWasmCallFunction(VMFunctionBody);
 
-/// An imported function.
-///
-/// Basically the same as `VMFuncRef`, except that `wasm_call` is not optional.
-#[derive(Debug, Clone)]
-#[repr(C)]
-pub struct VMFunctionImport {
-    /// Same as `VMFuncRef::array_call`.
-    pub array_call: VmPtr<VMArrayCallFunction>,
-
-    /// Same as `VMFuncRef::wasm_call`, except always non-null. Must be filled
-    /// in by the time Wasm is importing this function!
-    pub wasm_call: VmPtr<VMWasmCallFunction>,
-
-    /// Function signature's _actual_ type id.
-    ///
-    /// This is the type that the function was defined with, not the type that
-    /// it was imported as. These two can be different in the face of subtyping
-    /// and we need the former for to correctly implement dynamic downcasts.
-    pub type_index: VMSharedTypeIndex,
-
-    /// Same as `VMFuncRef::vmctx`.
-    pub vmctx: VmPtr<VMOpaqueContext>,
-    // If more elements are added here, remember to add offset_of tests below!
-}
-
-// SAFETY: the above structure is repr(C) and only contains `VmSafe` fields.
+// SAFETY: `VMFunctionImport` is generated with `#[repr(C)]` and only contains
+// `VmSafe` fields.
 unsafe impl VmSafe for VMFunctionImport {}
 
 impl VMFunctionImport {
@@ -119,33 +97,6 @@ mod test_vmfunction_import {
     use super::{VMFuncRef, VMFunctionImport};
     use core::mem::offset_of;
     use std::mem::size_of;
-    use wasmtime_environ::{HostPtr, Module, StaticModuleIndex, VMOffsets};
-
-    #[test]
-    fn check_vmfunction_import_offsets() {
-        let module = Module::new(StaticModuleIndex::from_u32(0));
-        let offsets = VMOffsets::new(HostPtr, &module);
-        assert_eq!(
-            size_of::<VMFunctionImport>(),
-            usize::from(offsets.size_of_vmfunction_import())
-        );
-        assert_eq!(
-            offset_of!(VMFunctionImport, array_call),
-            usize::from(offsets.vmfunction_import_array_call())
-        );
-        assert_eq!(
-            offset_of!(VMFunctionImport, wasm_call),
-            usize::from(offsets.vmfunction_import_wasm_call())
-        );
-        assert_eq!(
-            offset_of!(VMFunctionImport, type_index),
-            usize::from(offsets.vmfunction_import_type_index())
-        );
-        assert_eq!(
-            offset_of!(VMFunctionImport, vmctx),
-            usize::from(offsets.vmfunction_import_vmctx())
-        );
-    }
 
     #[test]
     fn vmfunction_import_and_vmfunc_ref_have_same_layout() {
@@ -190,53 +141,14 @@ mod test_vmfunction_body {
     }
 }
 
-/// The fields compiled code needs to access to utilize a WebAssembly table
-/// imported from another instance.
-#[derive(Debug, Copy, Clone)]
-#[repr(C)]
-pub struct VMTableImport {
-    /// A pointer to the imported table description.
-    pub from: VmPtr<VMTableDefinition>,
-
-    /// A pointer to the `VMContext` that owns the table description.
-    pub vmctx: VmPtr<VMContext>,
-
-    /// The table index, within `vmctx`, this definition resides at.
-    pub index: DefinedTableIndex,
-}
-
-// SAFETY: the above structure is repr(C) and only contains `VmSafe` fields.
+// SAFETY: `VMTableImport` is generated with `#[repr(C)]` and only contains
+// `VmSafe` fields.
 unsafe impl VmSafe for VMTableImport {}
 
 #[cfg(test)]
 mod test_vmtable {
-    use super::VMTableImport;
-    use core::mem::offset_of;
-    use std::mem::size_of;
     use wasmtime_environ::component::{Component, VMComponentOffsets};
-    use wasmtime_environ::{HostPtr, Module, StaticModuleIndex, VMOffsets};
-
-    #[test]
-    fn check_vmtable_offsets() {
-        let module = Module::new(StaticModuleIndex::from_u32(0));
-        let offsets = VMOffsets::new(HostPtr, &module);
-        assert_eq!(
-            size_of::<VMTableImport>(),
-            usize::from(offsets.size_of_vmtable_import())
-        );
-        assert_eq!(
-            offset_of!(VMTableImport, from),
-            usize::from(offsets.vmtable_import_from())
-        );
-        assert_eq!(
-            offset_of!(VMTableImport, vmctx),
-            usize::from(offsets.vmtable_import_vmctx())
-        );
-        assert_eq!(
-            offset_of!(VMTableImport, index),
-            usize::from(offsets.vmtable_import_index())
-        );
-    }
+    use wasmtime_environ::{HostPtr, Module, PtrSize, StaticModuleIndex, VMOffsets};
 
     #[test]
     fn ensure_sizes_match() {
@@ -248,86 +160,18 @@ mod test_vmtable {
         let component = Component::default();
         let vm_component_offsets = VMComponentOffsets::new(HostPtr, &component);
         assert_eq!(
-            vm_offsets.size_of_vmtable_import(),
-            vm_component_offsets.size_of_vmtable_import()
+            vm_offsets.ptr.vm_table_import().size(),
+            vm_component_offsets.ptr.vm_table_import().size()
         );
     }
 }
 
-/// The fields compiled code needs to access to utilize a WebAssembly linear
-/// memory imported from another instance.
-#[derive(Debug, Copy, Clone)]
-#[repr(C)]
-pub struct VMMemoryImport {
-    /// A pointer to the imported memory description.
-    pub from: VmPtr<VMMemoryDefinition>,
-
-    /// A pointer to the `VMContext` that owns the memory description.
-    pub vmctx: VmPtr<VMContext>,
-
-    /// The index of the memory in the containing `vmctx`.
-    pub index: DefinedMemoryIndex,
-}
-
-// SAFETY: the above structure is repr(C) and only contains `VmSafe` fields.
+// SAFETY: `VMMemoryImport` is generated with `#[repr(C)]` and only contains
+// `VmSafe` fields.
 unsafe impl VmSafe for VMMemoryImport {}
 
-#[cfg(test)]
-mod test_vmmemory_import {
-    use super::VMMemoryImport;
-    use core::mem::offset_of;
-    use std::mem::size_of;
-    use wasmtime_environ::{HostPtr, Module, StaticModuleIndex, VMOffsets};
-
-    #[test]
-    fn check_vmmemory_import_offsets() {
-        let module = Module::new(StaticModuleIndex::from_u32(0));
-        let offsets = VMOffsets::new(HostPtr, &module);
-        assert_eq!(
-            size_of::<VMMemoryImport>(),
-            usize::from(offsets.size_of_vmmemory_import())
-        );
-        assert_eq!(
-            offset_of!(VMMemoryImport, from),
-            usize::from(offsets.vmmemory_import_from())
-        );
-        assert_eq!(
-            offset_of!(VMMemoryImport, vmctx),
-            usize::from(offsets.vmmemory_import_vmctx())
-        );
-        assert_eq!(
-            offset_of!(VMMemoryImport, index),
-            usize::from(offsets.vmmemory_import_index())
-        );
-    }
-}
-
-/// The fields compiled code needs to access to utilize a WebAssembly global
-/// variable imported from another instance.
-///
-/// Note that unlike with functions, tables, and memories, `VMGlobalImport`
-/// doesn't include a `vmctx` pointer. Globals are never resized, and don't
-/// require a `vmctx` pointer to access.
-#[derive(Debug, Copy, Clone)]
-#[repr(C)]
-pub struct VMGlobalImport {
-    /// A pointer to the imported global variable description.
-    pub from: VmPtr<VMGlobalDefinition>,
-
-    /// A pointer to the context that owns the global.
-    ///
-    /// Exactly what's stored here is dictated by `kind` below. This is `None`
-    /// for `VMGlobalKind::Host`, it's a `VMContext` for
-    /// `VMGlobalKind::Instance`, and it's `VMComponentContext` for
-    /// `VMGlobalKind::ComponentFlags`.
-    pub vmctx: Option<VmPtr<VMOpaqueContext>>,
-
-    /// The kind of global, and extra location information in addition to
-    /// `vmctx` above.
-    pub kind: VMGlobalKind,
-}
-
-// SAFETY: the above structure is repr(C) and only contains `VmSafe` fields.
+// SAFETY: `VMGlobalImport` is generated with `#[repr(C)]` and only contains
+// `VmSafe` fields.
 unsafe impl VmSafe for VMGlobalImport {}
 
 /// The kinds of globals that Wasmtime has.
@@ -341,101 +185,301 @@ pub enum VMGlobalKind {
     /// Flags for a component instance, stored in `VMComponentContext`.
     #[cfg(feature = "component-model")]
     ComponentFlags(wasmtime_environ::component::RuntimeComponentInstanceIndex),
-    #[cfg(feature = "component-model")]
-    TaskMayBlock,
 }
 
 // SAFETY: the above enum is repr(C) and stores nothing else
 unsafe impl VmSafe for VMGlobalKind {}
 
-#[cfg(test)]
-mod test_vmglobal_import {
-    use super::VMGlobalImport;
-    use core::mem::offset_of;
-    use std::mem::size_of;
-    use wasmtime_environ::{HostPtr, Module, StaticModuleIndex, VMOffsets};
-
-    #[test]
-    fn check_vmglobal_import_offsets() {
-        let module = Module::new(StaticModuleIndex::from_u32(0));
-        let offsets = VMOffsets::new(HostPtr, &module);
-        assert_eq!(
-            size_of::<VMGlobalImport>(),
-            usize::from(offsets.size_of_vmglobal_import())
-        );
-        assert_eq!(
-            offset_of!(VMGlobalImport, from),
-            usize::from(offsets.vmglobal_import_from())
-        );
-    }
-}
-
-/// The fields compiled code needs to access to utilize a WebAssembly
-/// tag imported from another instance.
-#[derive(Debug, Copy, Clone)]
-#[repr(C)]
-pub struct VMTagImport {
-    /// A pointer to the imported tag description.
-    pub from: VmPtr<VMTagDefinition>,
-
-    /// The instance that owns this tag.
-    pub vmctx: VmPtr<VMContext>,
-
-    /// The index of the tag in the containing `vmctx`.
-    pub index: DefinedTagIndex,
-}
-
-// SAFETY: the above structure is repr(C) and only contains `VmSafe` fields.
+// SAFETY: `VMTagImport` is generated with `#[repr(C)]` and only contains
+// `VmSafe` fields.
 unsafe impl VmSafe for VMTagImport {}
 
-#[cfg(test)]
-mod test_vmtag_import {
-    use super::VMTagImport;
-    use core::mem::{offset_of, size_of};
-    use wasmtime_environ::{HostPtr, Module, StaticModuleIndex, VMOffsets};
+/// Define the runtime definitions of the shared `VM*` types.
+#[allow(
+    unused_macro_rules,
+    reason = "the `@test` arms are only expanded inside the `#[cfg(test)]` \
+              layout-test module, and the enum arms go unused whenever no \
+              `VM*` type is an enum"
+)]
+macro_rules! define_vm_types {
+    // Emit the layout test for one `struct` VM type: its size and alignment,
+    // plus each field's offset, checked against the real Rust type.
+    (@test [ $($cfg:tt)* ] $Name:ident $snake:ident [ $($fname:ident)* ]) => {
+        $($cfg)*
+        #[test]
+        fn $snake() {
+            use super::$Name;
 
-    #[test]
-    fn check_vmtag_import_offsets() {
-        let module = Module::new(StaticModuleIndex::from_u32(0));
-        let offsets = VMOffsets::new(HostPtr, &module);
-        assert_eq!(
-            size_of::<VMTagImport>(),
-            usize::from(offsets.size_of_vmtag_import())
+            let host = HostPtr;
+            let offsets = host.$snake();
+
+            let expected = usize::from(offsets.size());
+            let actual = size_of::<$Name>();
+            assert_eq!(
+                expected,
+                actual,
+                "size of {} failed: {expected} (expected) != {actual} (actual)",
+                stringify!($Name),
+            );
+
+            let expected = usize::from(offsets.align());
+            let actual = align_of::<$Name>();
+            assert_eq!(
+                expected,
+                actual,
+                "alignment of {} failed: {expected} (expected) != {actual} (actual)",
+                stringify!($Name),
+            );
+
+            $(
+                let expected = usize::from(offsets.$fname());
+                let actual = offset_of!($Name, $fname);
+                assert_eq!(
+                    expected,
+                    actual,
+                    "offset of {}::{} failed: {expected} (expected) != {actual} (actual)",
+                    stringify!($Name),
+                    stringify!($fname),
+                );
+            )*
+        }
+    };
+
+    // Emit the layout test for one `#[repr(C, $tag)]` enum VM type.
+    //
+    // `offset_of!` does not work on enum variants, so instead of measuring a
+    // variant field's offset this checks the generated offsets against the
+    // layout rule `#[repr(C, $tag)]` guarantees, evaluated with each field
+    // type's real `size_of`/`align_of`.
+    (@test_enum [ $($cfg:tt)* ] $Name:ident $snake:ident $tag:ty [
+        $( { $vsnake:ident $Variant:ident [ $( $fname:ident : $fty:ty , )* ] } )*
+    ]) => {
+        $($cfg)*
+        #[test]
+        fn $snake() {
+            use super::$Name;
+
+            let host = HostPtr;
+            let offsets = host.$snake();
+
+            let expected = usize::from(offsets.size());
+            let actual = size_of::<$Name>();
+            assert_eq!(
+                expected,
+                actual,
+                "size of {} failed: {expected} (expected) != {actual} (actual)",
+                stringify!($Name),
+            );
+
+            let expected = usize::from(offsets.align());
+            let actual = align_of::<$Name>();
+            assert_eq!(
+                expected,
+                actual,
+                "alignment of {} failed: {expected} (expected) != {actual} (actual)",
+                stringify!($Name),
+            );
+
+            let expected = usize::from(offsets.tag_size());
+            let actual = size_of::<$tag>();
+            assert_eq!(
+                expected,
+                actual,
+                "tag size of {} failed: {expected} (expected) != {actual} (actual)",
+                stringify!($Name),
+            );
+
+            // The payload of a `#[repr(C, $tag)]` enum starts just past the
+            // tag, rounded up to the enum's alignment.
+            let expected = usize::from(offsets.payload());
+            let actual = align_up(size_of::<$tag>(), align_of::<$Name>());
+            assert_eq!(
+                expected,
+                actual,
+                "payload offset of {} failed: {expected} (expected) != {actual} (actual)",
+                stringify!($Name),
+            );
+
+            $(
+                // A variant with no fields leaves both untouched.
+                #[allow(
+                    unused_assignments,
+                    unused_mut,
+                    unused_variables,
+                    reason = "a variant may have no fields, and the last \
+                              field's size is accumulated but never read"
+                )]
+                {
+                    let variant = offsets.$vsnake();
+                    let mut o = usize::from(offsets.payload());
+                    $(
+                        o = align_up(o, align_of::<$fty>());
+                        let expected = usize::from(variant.$fname());
+                        assert_eq!(
+                            expected,
+                            o,
+                            "offset of {}::{}::{} failed: \
+                             {expected} (expected) != {o} (actual)",
+                            stringify!($Name),
+                            stringify!($Variant),
+                            stringify!($fname),
+                        );
+                        o += size_of::<$fty>();
+                    )*
+                }
+            )*
+        }
+    };
+
+    // Munched one at a time rather than matched as a repetition because a
+    // `struct` and an `enum` do not share a body shape.
+    (@munch { $($defs:tt)* } { $($tests:tt)* }) => {
+        $($defs)*
+
+        #[cfg(test)]
+        #[allow(
+            unused_imports,
+            dead_code,
+            reason = "the glob import and `align_up` are only used by the enum \
+                      tests, and not every `VM*` type is an enum"
+        )]
+        mod test_vm_type_layouts {
+            // The enum tests name variant fields' types, so the module needs
+            // everything the definitions above were written against.
+            use super::*;
+            use core::mem::{align_of, offset_of, size_of};
+            use wasmtime_environ::{HostPtr, PtrSize};
+
+            /// Round `offset` up to a multiple of `align`.
+            fn align_up(offset: usize, align: usize) -> usize {
+                offset.next_multiple_of(align)
+            }
+
+            $($tests)*
+        }
+    };
+
+    (@munch { $($defs:tt)* } { $($tests:tt)* }
+        $(#[doc = $sdoc:literal])*
+        $(#[cfg($($scfg:tt)*)])?
+        $(#[derive($($d:ident),*)])?
+        #[repr(C, $tag:ident)]
+        #[snake_name = $snake:ident]
+        $svis:vis enum $Name:ident {
+            $(
+                $(#[doc = $vdoc:literal])*
+                #[snake_name = $vsnake:ident]
+                $(#[$vattr:meta])*
+                $Variant:ident {
+                    $(
+                        $(#[doc = $fdoc:literal])*
+                        $(#[aggregate])?
+                        $(#[indexed])?
+                        $(#[readonly])?
+                        $(#[can_move])?
+                        $fname:ident : $fty:ty ,
+                    )*
+                } = $disc:literal ,
+            )*
+        }
+        $($rest:tt)*
+    ) => {
+        define_vm_types!(
+            @munch
+            {
+                $($defs)*
+
+                $(#[doc = $sdoc])*
+                $(#[cfg($($scfg)*)])?
+                $(#[derive($($d),*)])?
+                #[repr(C, $tag)]
+                $svis enum $Name {
+                    $(
+                        $(#[doc = $vdoc])*
+                        $(#[$vattr])*
+                        $Variant {
+                            $(
+                                $(#[doc = $fdoc])*
+                                $fname: $fty,
+                            )*
+                        } = $disc,
+                    )*
+                }
+            }
+            {
+                $($tests)*
+
+                define_vm_types!(
+                    @test_enum
+                    [ $(#[cfg($($scfg)*)])? ]
+                    $Name $snake $tag
+                    [ $( { $vsnake $Variant [ $( $fname : $fty , )* ] } )* ]
+                );
+            }
+            $($rest)*
         );
-        assert_eq!(
-            offset_of!(VMTagImport, from),
-            usize::from(offsets.vmtag_import_from())
+    };
+
+    (@munch { $($defs:tt)* } { $($tests:tt)* }
+        $(#[doc = $sdoc:literal])*
+        $(#[cfg($($scfg:tt)*)])?
+        $(#[derive($($d:ident),*)])?
+        #[repr($($repr:tt)*)]
+        #[snake_name = $snake:ident]
+        $svis:vis struct $Name:ident {
+            $(
+                $(#[doc = $fdoc:literal])*
+                $(#[aggregate])?
+                $(#[indexed])?
+                $(#[readonly])?
+                $(#[can_move])?
+                // Unlike the offsets and alias-region consumers, this one only
+                // ever re-emits a field's type verbatim, so it can capture the
+                // whole type as one fragment instead of taking it apart.
+                $fvis:vis $fname:ident : $fty:ty ,
+            )*
+        }
+        $($rest:tt)*
+    ) => {
+        define_vm_types!(
+            @munch
+            {
+                $($defs)*
+
+                $(#[doc = $sdoc])*
+                $(#[cfg($($scfg)*)])?
+                $(#[derive($($d),*)])?
+                #[repr($($repr)*)]
+                $svis struct $Name {
+                    $(
+                        $(#[doc = $fdoc])*
+                        $fvis $fname: $fty,
+                    )*
+                }
+            }
+            {
+                $($tests)*
+
+                define_vm_types!(
+                    @test
+                    [ $(#[cfg($($scfg)*)])? ]
+                    $Name $snake
+                    [ $($fname)* ]
+                );
+            }
+            $($rest)*
         );
-        assert_eq!(
-            offset_of!(VMTagImport, vmctx),
-            usize::from(offsets.vmtag_import_vmctx())
-        );
-        assert_eq!(
-            offset_of!(VMTagImport, index),
-            usize::from(offsets.vmtag_import_index())
-        );
-    }
+    };
+
+    ( $($defs:tt)* ) => {
+        define_vm_types!(@munch {} {} $($defs)*);
+    };
 }
+wasmtime_environ::for_each_vm_type!(define_vm_types);
 
-/// The fields compiled code needs to access to utilize a WebAssembly linear
-/// memory defined within the instance, namely the start address and the
-/// size in bytes.
-#[derive(Debug)]
-#[repr(C)]
-pub struct VMMemoryDefinition {
-    /// The start address.
-    pub base: VmPtr<u8>,
-
-    /// The current logical size of this linear memory in bytes.
-    ///
-    /// This is atomic because shared memories must be able to grow their length
-    /// atomically. For relaxed access, see
-    /// [`VMMemoryDefinition::current_length()`].
-    pub current_length: AtomicUsize,
-}
-
-// SAFETY: the above definition has `repr(C)` and each field individually
-// implements `VmSafe`, which satisfies the requirements of this trait.
+// SAFETY: `VMMemoryDefinition` is generated with `#[repr(C)]` and each field
+// individually implements `VmSafe`, which satisfies the requirements of this
+// trait.
 unsafe impl VmSafe for VMMemoryDefinition {}
 
 impl VMMemoryDefinition {
@@ -464,91 +508,12 @@ impl VMMemoryDefinition {
     }
 }
 
-#[cfg(test)]
-mod test_vmmemory_definition {
-    use super::VMMemoryDefinition;
-    use core::mem::offset_of;
-    use std::mem::size_of;
-    use wasmtime_environ::{HostPtr, Module, PtrSize, StaticModuleIndex, VMOffsets};
-
-    #[test]
-    fn check_vmmemory_definition_offsets() {
-        let module = Module::new(StaticModuleIndex::from_u32(0));
-        let offsets = VMOffsets::new(HostPtr, &module);
-        assert_eq!(
-            size_of::<VMMemoryDefinition>(),
-            usize::from(offsets.ptr.size_of_vmmemory_definition())
-        );
-        assert_eq!(
-            offset_of!(VMMemoryDefinition, base),
-            usize::from(offsets.ptr.vmmemory_definition_base())
-        );
-        assert_eq!(
-            offset_of!(VMMemoryDefinition, current_length),
-            usize::from(offsets.ptr.vmmemory_definition_current_length())
-        );
-        /* TODO: Assert that the size of `current_length` matches.
-        assert_eq!(
-            size_of::<VMMemoryDefinition::current_length>(),
-            usize::from(offsets.size_of_vmmemory_definition_current_length())
-        );
-        */
-    }
-}
-
-/// The fields compiled code needs to access to utilize a WebAssembly table
-/// defined within the instance.
-#[derive(Debug, Copy, Clone)]
-#[repr(C)]
-pub struct VMTableDefinition {
-    /// Pointer to the table data.
-    pub base: VmPtr<u8>,
-
-    /// The current number of elements in the table.
-    pub current_elements: usize,
-}
-
-// SAFETY: the above structure is repr(C) and only contains `VmSafe` fields.
+// SAFETY: `VMTableDefinition` is generated with `#[repr(C)]` and only contains
+// `VmSafe` fields.
 unsafe impl VmSafe for VMTableDefinition {}
 
-#[cfg(test)]
-mod test_vmtable_definition {
-    use super::VMTableDefinition;
-    use core::mem::offset_of;
-    use std::mem::size_of;
-    use wasmtime_environ::{HostPtr, Module, StaticModuleIndex, VMOffsets};
-
-    #[test]
-    fn check_vmtable_definition_offsets() {
-        let module = Module::new(StaticModuleIndex::from_u32(0));
-        let offsets = VMOffsets::new(HostPtr, &module);
-        assert_eq!(
-            size_of::<VMTableDefinition>(),
-            usize::from(offsets.size_of_vmtable_definition())
-        );
-        assert_eq!(
-            offset_of!(VMTableDefinition, base),
-            usize::from(offsets.vmtable_definition_base())
-        );
-        assert_eq!(
-            offset_of!(VMTableDefinition, current_elements),
-            usize::from(offsets.vmtable_definition_current_elements())
-        );
-    }
-}
-
-/// The storage for a WebAssembly global defined within the instance.
-///
-/// TODO: Pack the globals more densely, rather than using the same size
-/// for every type.
-#[derive(Debug)]
-#[repr(C, align(16))]
-pub struct VMGlobalDefinition {
-    storage: [u8; 16],
-    // If more elements are added here, remember to add offset_of tests below!
-}
-
-// SAFETY: the above structure is repr(C) and only contains `VmSafe` fields.
+// SAFETY: `VMGlobalDefinition` is `#[repr(C)]` and only contains `VmSafe`
+// fields.
 unsafe impl VmSafe for VMGlobalDefinition {}
 
 #[cfg(test)]
@@ -558,7 +523,19 @@ mod test_vmglobal_definition {
     use wasmtime_environ::{HostPtr, Module, PtrSize, StaticModuleIndex, VMOffsets};
 
     #[test]
+    fn check_vmglobal_definition_size() {
+        // The compiler lays out globals using this size; see
+        // `vmctx_field_size!` in `wasmtime-environ`.
+        assert_eq!(size_of::<VMGlobalDefinition>(), 16);
+        assert_eq!(
+            size_of::<VMGlobalDefinition>(),
+            usize::from(HostPtr.maximum_value_size())
+        );
+    }
+
+    #[test]
     fn check_vmglobal_definition_alignment() {
+        assert_eq!(align_of::<VMGlobalDefinition>(), 16);
         assert!(align_of::<VMGlobalDefinition>() >= align_of::<i32>());
         assert!(align_of::<VMGlobalDefinition>() >= align_of::<i64>());
         assert!(align_of::<VMGlobalDefinition>() >= align_of::<f32>());
@@ -569,20 +546,10 @@ mod test_vmglobal_definition {
     }
 
     #[test]
-    fn check_vmglobal_definition_offsets() {
-        let module = Module::new(StaticModuleIndex::from_u32(0));
-        let offsets = VMOffsets::new(HostPtr, &module);
-        assert_eq!(
-            size_of::<VMGlobalDefinition>(),
-            usize::from(offsets.ptr.size_of_vmglobal_definition())
-        );
-    }
-
-    #[test]
     fn check_vmglobal_begins_aligned() {
         let module = Module::new(StaticModuleIndex::from_u32(0));
         let offsets = VMOffsets::new(HostPtr, &module);
-        assert_eq!(offsets.vmctx_globals_begin() % 16, 0);
+        assert_eq!(offsets.globals().begin() % 16, 0);
     }
 
     #[test]
@@ -592,171 +559,192 @@ mod test_vmglobal_definition {
     }
 }
 
+/// The storage for a WebAssembly global defined within the instance.
+///
+/// Compiled code reads and writes this storage directly, as the field that
+/// matches the global's type. Scalars are stored in native-endian order, except
+/// `v128`, which is little-endian.
+///
+/// TODO: Pack the globals more densely, rather than using the same size for
+/// every type.
+#[repr(C, align(16))]
+pub union VMGlobalDefinition {
+    // These values are all stored in native-endian
+    i32: i32,
+    i64: i64,
+    f32: u32,
+    f64: u64,
+    gc_ref: ManuallyDrop<Option<VMGcRef>>,
+    func_ref: Option<VmPtr<VMFuncRef>>,
+    // This is stored in little-endian
+    v128: [u8; 16],
+}
+
 impl VMGlobalDefinition {
     /// Construct a `VMGlobalDefinition`.
     pub fn new() -> Self {
-        Self { storage: [0; 16] }
+        Self { v128: [0; 16] }
     }
 
-    /// Return a reference to the value as an i32.
-    pub unsafe fn as_i32(&self) -> &i32 {
-        unsafe { &*(self.storage.as_ref().as_ptr().cast::<i32>()) }
+    /// Returns the value of this `i32` global.
+    ///
+    /// # Safety
+    ///
+    /// This function requires that the type of this global is `i32`.
+    pub unsafe fn get_i32(&self) -> i32 {
+        unsafe { self.i32 }
     }
 
-    /// Return a mutable reference to the value as an i32.
-    pub unsafe fn as_i32_mut(&mut self) -> &mut i32 {
-        unsafe { &mut *(self.storage.as_mut().as_mut_ptr().cast::<i32>()) }
+    /// Sets the value of this `i32` global.
+    ///
+    /// # Safety
+    ///
+    /// This function requires that the type of this global is `i32`.
+    pub unsafe fn set_i32(&mut self, val: i32) {
+        self.i32 = val;
     }
 
-    /// Return a reference to the value as a u32.
-    pub unsafe fn as_u32(&self) -> &u32 {
-        unsafe { &*(self.storage.as_ref().as_ptr().cast::<u32>()) }
+    /// Returns the value of this `i64` global.
+    ///
+    /// # Safety
+    ///
+    /// This function requires that the type of this global is `i64`.
+    pub unsafe fn get_i64(&self) -> i64 {
+        unsafe { self.i64 }
     }
 
-    /// Return a mutable reference to the value as an u32.
-    pub unsafe fn as_u32_mut(&mut self) -> &mut u32 {
-        unsafe { &mut *(self.storage.as_mut().as_mut_ptr().cast::<u32>()) }
+    /// Sets the value of this `i64` global.
+    ///
+    /// # Safety
+    ///
+    /// This function requires that the type of this global is `i64`.
+    pub unsafe fn set_i64(&mut self, val: i64) {
+        self.i64 = val;
     }
 
-    /// Return a reference to the value as an i64.
-    pub unsafe fn as_i64(&self) -> &i64 {
-        unsafe { &*(self.storage.as_ref().as_ptr().cast::<i64>()) }
+    /// Returns the bits of this `f32` global.
+    ///
+    /// # Safety
+    ///
+    /// This function requires that the type of this global is `f32`.
+    pub unsafe fn get_f32_bits(&self) -> u32 {
+        unsafe { self.f32 }
     }
 
-    /// Return a mutable reference to the value as an i64.
-    pub unsafe fn as_i64_mut(&mut self) -> &mut i64 {
-        unsafe { &mut *(self.storage.as_mut().as_mut_ptr().cast::<i64>()) }
+    /// Sets the bits of this `f32` global.
+    ///
+    /// # Safety
+    ///
+    /// This function requires that the type of this global is `f32`.
+    pub unsafe fn set_f32_bits(&mut self, bits: u32) {
+        self.f32 = bits;
     }
 
-    /// Return a reference to the value as an u64.
-    pub unsafe fn as_u64(&self) -> &u64 {
-        unsafe { &*(self.storage.as_ref().as_ptr().cast::<u64>()) }
+    /// Returns the bits of this `f64` global.
+    ///
+    /// # Safety
+    ///
+    /// This function requires that the type of this global is `f64`.
+    pub unsafe fn get_f64_bits(&self) -> u64 {
+        unsafe { self.f64 }
     }
 
-    /// Return a mutable reference to the value as an u64.
-    pub unsafe fn as_u64_mut(&mut self) -> &mut u64 {
-        unsafe { &mut *(self.storage.as_mut().as_mut_ptr().cast::<u64>()) }
+    /// Sets the bits of this `f64` global.
+    ///
+    /// # Safety
+    ///
+    /// This function requires that the type of this global is `f64`.
+    pub unsafe fn set_f64_bits(&mut self, bits: u64) {
+        self.f64 = bits;
     }
 
-    /// Return a reference to the value as an f32.
-    pub unsafe fn as_f32(&self) -> &f32 {
-        unsafe { &*(self.storage.as_ref().as_ptr().cast::<f32>()) }
-    }
-
-    /// Return a mutable reference to the value as an f32.
-    pub unsafe fn as_f32_mut(&mut self) -> &mut f32 {
-        unsafe { &mut *(self.storage.as_mut().as_mut_ptr().cast::<f32>()) }
-    }
-
-    /// Return a reference to the value as f32 bits.
-    pub unsafe fn as_f32_bits(&self) -> &u32 {
-        unsafe { &*(self.storage.as_ref().as_ptr().cast::<u32>()) }
-    }
-
-    /// Return a mutable reference to the value as f32 bits.
-    pub unsafe fn as_f32_bits_mut(&mut self) -> &mut u32 {
-        unsafe { &mut *(self.storage.as_mut().as_mut_ptr().cast::<u32>()) }
-    }
-
-    /// Return a reference to the value as an f64.
-    pub unsafe fn as_f64(&self) -> &f64 {
-        unsafe { &*(self.storage.as_ref().as_ptr().cast::<f64>()) }
-    }
-
-    /// Return a mutable reference to the value as an f64.
-    pub unsafe fn as_f64_mut(&mut self) -> &mut f64 {
-        unsafe { &mut *(self.storage.as_mut().as_mut_ptr().cast::<f64>()) }
-    }
-
-    /// Return a reference to the value as f64 bits.
-    pub unsafe fn as_f64_bits(&self) -> &u64 {
-        unsafe { &*(self.storage.as_ref().as_ptr().cast::<u64>()) }
-    }
-
-    /// Return a mutable reference to the value as f64 bits.
-    pub unsafe fn as_f64_bits_mut(&mut self) -> &mut u64 {
-        unsafe { &mut *(self.storage.as_mut().as_mut_ptr().cast::<u64>()) }
-    }
-
-    /// Gets the underlying 128-bit vector value.
-    //
-    // Note that vectors are stored in little-endian format while other types
-    // are stored in native-endian format.
+    /// Returns the value of this `v128` global.
+    ///
+    /// # Safety
+    ///
+    /// This function requires that the type of this global is `v128`.
     pub unsafe fn get_u128(&self) -> u128 {
-        unsafe { u128::from_le(*(self.storage.as_ref().as_ptr().cast::<u128>())) }
+        u128::from_le_bytes(unsafe { self.v128 })
     }
 
-    /// Sets the 128-bit vector values.
-    //
-    // Note that vectors are stored in little-endian format while other types
-    // are stored in native-endian format.
+    /// Sets the value of this `v128` global.
+    ///
+    /// # Safety
+    ///
+    /// This function requires that the type of this global is `v128`.
     pub unsafe fn set_u128(&mut self, val: u128) {
-        unsafe {
-            *self.storage.as_mut().as_mut_ptr().cast::<u128>() = val.to_le();
-        }
+        self.v128 = val.to_le_bytes();
     }
 
-    /// Return a reference to the value as u128 bits.
-    pub unsafe fn as_u128_bits(&self) -> &[u8; 16] {
-        unsafe { &*(self.storage.as_ref().as_ptr().cast::<[u8; 16]>()) }
-    }
-
-    /// Return a mutable reference to the value as u128 bits.
-    pub unsafe fn as_u128_bits_mut(&mut self) -> &mut [u8; 16] {
-        unsafe { &mut *(self.storage.as_mut().as_mut_ptr().cast::<[u8; 16]>()) }
-    }
-
-    /// Return a reference to the global value as a borrowed GC reference.
+    /// Returns the value of this GC reference global.
+    ///
+    /// # Safety
+    ///
+    /// This function requires that the type of this global is a GC reference,
+    /// for example `extrenref`, `anyref`, `exnref`, etc.
     pub unsafe fn as_gc_ref(&self) -> Option<&VMGcRef> {
-        let raw_ptr = self.storage.as_ref().as_ptr().cast::<Option<VMGcRef>>();
-        let ret = unsafe { (*raw_ptr).as_ref() };
+        let ret = unsafe { (*self.gc_ref).as_ref() };
         assert!(cfg!(feature = "gc") || ret.is_none());
         ret
     }
 
-    /// Return a reference to the global value as a borrowed GC reference.
+    /// Returns the value of this GC reference global, mutably.
+    ///
+    /// # Safety
+    ///
+    /// This function requires that the type of this global is a GC reference,
+    /// for example `extrenref`, `anyref`, `exnref`, etc.
     pub unsafe fn as_gc_ref_mut(&mut self) -> Option<&mut VMGcRef> {
-        let raw_ptr = self.storage.as_mut().as_mut_ptr().cast::<Option<VMGcRef>>();
-        let ret = unsafe { (*raw_ptr).as_mut() };
+        let ret = unsafe { (*self.gc_ref).as_mut() };
         assert!(cfg!(feature = "gc") || ret.is_none());
         ret
     }
 
-    /// Initialize a global to the given GC reference.
+    /// Initialize this GC reference global to the given GC reference.
+    ///
+    /// # Safety
+    ///
+    /// This function requires that the type of this global is a GC reference,
+    /// for example `extrenref`, `anyref`, `exnref`, etc.
     pub unsafe fn init_gc_ref(
         &mut self,
         store: &mut StoreOpaque,
         gc_ref: Option<&VMGcRef>,
     ) -> Result<()> {
-        let dest = unsafe {
-            &mut *(self
-                .storage
-                .as_mut()
-                .as_mut_ptr()
-                .cast::<MaybeUninit<Option<VMGcRef>>>())
-        };
-
+        // SAFETY: `MaybeUninit<T>` has the same layout as `T`, and this global
+        // is uninitialized, so it must not be read as a `VMGcRef`.
+        let dest = unsafe { &mut *(&raw mut self.gc_ref).cast::<MaybeUninit<Option<VMGcRef>>>() };
         store.init_gc_ref(dest, gc_ref)
     }
 
-    /// Write a GC reference into this global value.
+    /// Write a GC reference into this GC reference global.
     pub unsafe fn write_gc_ref(
         &mut self,
         store: &mut StoreOpaque,
         gc_ref: Option<&VMGcRef>,
     ) -> Result<()> {
-        let dest = unsafe { &mut *(self.storage.as_mut().as_mut_ptr().cast::<Option<VMGcRef>>()) };
+        let dest = unsafe { &mut *self.gc_ref };
         store.write_gc_ref(dest, gc_ref)
     }
 
-    /// Return a reference to the value as a `VMFuncRef`.
-    pub unsafe fn as_func_ref(&self) -> *mut VMFuncRef {
-        unsafe { *(self.storage.as_ref().as_ptr().cast::<*mut VMFuncRef>()) }
+    /// Returns the value of this funcref global.
+    ///
+    /// # Safety
+    ///
+    /// This function requires that the type of this global is a `funcref` or
+    /// a concrete function type.
+    pub unsafe fn get_func_ref(&self) -> Option<NonNull<VMFuncRef>> {
+        unsafe { self.func_ref.map(|p| p.as_non_null()) }
     }
 
-    /// Return a mutable reference to the value as a `VMFuncRef`.
-    pub unsafe fn as_func_ref_mut(&mut self) -> &mut *mut VMFuncRef {
-        unsafe { &mut *(self.storage.as_mut().as_mut_ptr().cast::<*mut VMFuncRef>()) }
+    /// Sets the value of this funcref global.
+    ///
+    /// # Safety
+    ///
+    /// This function requires that the type of this global is a `funcref` or
+    /// a concrete function type.
+    pub unsafe fn set_func_ref(&mut self, func_ref: Option<NonNull<VMFuncRef>>) {
+        self.func_ref = func_ref.map(VmPtr::from);
     }
 }
 
@@ -777,97 +765,54 @@ mod test_vmshared_type_index {
     }
 }
 
-/// A WebAssembly tag defined within the instance.
-///
-#[derive(Debug)]
-#[repr(C)]
-pub struct VMTagDefinition {
-    /// Function signature's type id.
-    pub type_index: VMSharedTypeIndex,
-}
-
 impl VMTagDefinition {
     pub fn new(type_index: VMSharedTypeIndex) -> Self {
         Self { type_index }
     }
 }
 
-// SAFETY: the above structure is repr(C) and only contains VmSafe
-// fields.
+// SAFETY: `VMTagDefinition` is generated with `#[repr(C)]` and only contains
+// `VmSafe` fields.
 unsafe impl VmSafe for VMTagDefinition {}
 
 #[cfg(test)]
 mod test_vmtag_definition {
-    use super::VMTagDefinition;
-    use std::mem::size_of;
-    use wasmtime_environ::{HostPtr, Module, PtrSize, StaticModuleIndex, VMOffsets};
-
-    #[test]
-    fn check_vmtag_definition_offsets() {
-        let module = Module::new(StaticModuleIndex::from_u32(0));
-        let offsets = VMOffsets::new(HostPtr, &module);
-        assert_eq!(
-            size_of::<VMTagDefinition>(),
-            usize::from(offsets.ptr.size_of_vmtag_definition())
-        );
-    }
+    use wasmtime_environ::{HostPtr, Module, StaticModuleIndex, VMOffsets};
 
     #[test]
     fn check_vmtag_begins_aligned() {
         let module = Module::new(StaticModuleIndex::from_u32(0));
         let offsets = VMOffsets::new(HostPtr, &module);
-        assert_eq!(offsets.vmctx_tags_begin() % 16, 0);
+        assert_eq!(offsets.tags().begin() % 16, 0);
     }
 }
 
-/// The VM caller-checked "funcref" record, for caller-side signature checking.
-///
-/// It consists of function pointer(s), a type id to be checked by the
-/// caller, and the vmctx closure associated with this function.
-#[derive(Debug, Clone)]
-#[repr(C)]
-pub struct VMFuncRef {
-    /// Function pointer for this funcref if being called via the "array"
-    /// calling convention that `Func::new` et al use.
-    pub array_call: VmPtr<VMArrayCallFunction>,
-
-    /// Function pointer for this funcref if being called via the calling
-    /// convention we use when compiling Wasm.
-    ///
-    /// Most functions come with a function pointer that we can use when they
-    /// are called from Wasm. The notable exception is when we `Func::wrap` a
-    /// host function, and we don't have a Wasm compiler on hand to compile a
-    /// Wasm-to-native trampoline for the function. In this case, we leave
-    /// `wasm_call` empty until the function is passed as an import to Wasm (or
-    /// otherwise exposed to Wasm via tables/globals). At this point, we look up
-    /// a Wasm-to-native trampoline for the function in the Wasm's compiled
-    /// module and use that fill in `VMFunctionImport::wasm_call`. **However**
-    /// there is no guarantee that the Wasm module has a trampoline for this
-    /// function's signature. The Wasm module only has trampolines for its
-    /// types, and if this function isn't of one of those types, then the Wasm
-    /// module will not have a trampoline for it. This is actually okay, because
-    /// it means that the Wasm cannot actually call this function. But it does
-    /// mean that this field needs to be an `Option` even though it is non-null
-    /// the vast vast vast majority of the time.
-    pub wasm_call: Option<VmPtr<VMWasmCallFunction>>,
-
-    /// Function signature's type id.
-    pub type_index: VMSharedTypeIndex,
-
-    /// The VM state associated with this function.
-    ///
-    /// The actual definition of what this pointer points to depends on the
-    /// function being referenced: for core Wasm functions, this is a `*mut
-    /// VMContext`, for host functions it is a `*mut VMHostFuncContext`, and for
-    /// component functions it is a `*mut VMComponentContext`.
-    pub vmctx: VmPtr<VMOpaqueContext>,
-    // If more elements are added here, remember to add offset_of tests below!
-}
-
-// SAFETY: the above structure is repr(C) and only contains `VmSafe` fields.
+// SAFETY: `VMFuncRef` is generated with `#[repr(C)]` and only contains
+// `VmSafe` fields.
 unsafe impl VmSafe for VMFuncRef {}
 
+/// The identity of a function within its store; see [`VMFuncRef::hash_key`].
+#[cfg(feature = "rr")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct VMFuncRefHashKey {
+    vmctx: usize,
+    array_call: usize,
+}
+
 impl VMFuncRef {
+    /// Get a stable hash key for this function.
+    ///
+    /// This is consistent across all of the `VMFuncRef`s of a function: host
+    /// functions may have store-local copies with a filled-in `wasm_call`
+    /// trampoline, while the original `VMFuncRef` has none.
+    #[cfg(feature = "rr")]
+    pub(crate) fn hash_key(&self) -> VMFuncRefHashKey {
+        VMFuncRefHashKey {
+            vmctx: self.vmctx.addr().get(),
+            array_call: self.array_call.addr().get(),
+        }
+    }
+
     /// Invokes the `array_call` field of this `VMFuncRef` with the supplied
     /// arguments.
     ///
@@ -965,40 +910,6 @@ impl VMFuncRef {
     }
 }
 
-#[cfg(test)]
-mod test_vm_func_ref {
-    use super::VMFuncRef;
-    use core::mem::offset_of;
-    use std::mem::size_of;
-    use wasmtime_environ::{HostPtr, Module, PtrSize, StaticModuleIndex, VMOffsets};
-
-    #[test]
-    fn check_vm_func_ref_offsets() {
-        let module = Module::new(StaticModuleIndex::from_u32(0));
-        let offsets = VMOffsets::new(HostPtr, &module);
-        assert_eq!(
-            size_of::<VMFuncRef>(),
-            usize::from(offsets.ptr.size_of_vm_func_ref())
-        );
-        assert_eq!(
-            offset_of!(VMFuncRef, array_call),
-            usize::from(offsets.ptr.vm_func_ref_array_call())
-        );
-        assert_eq!(
-            offset_of!(VMFuncRef, wasm_call),
-            usize::from(offsets.ptr.vm_func_ref_wasm_call())
-        );
-        assert_eq!(
-            offset_of!(VMFuncRef, type_index),
-            usize::from(offsets.ptr.vm_func_ref_type_index())
-        );
-        assert_eq!(
-            offset_of!(VMFuncRef, vmctx),
-            usize::from(offsets.ptr.vm_func_ref_vmctx())
-        );
-    }
-}
-
 macro_rules! define_builtin_array {
     (
         $(
@@ -1069,178 +980,6 @@ const _: () = {
     )
 };
 
-/// Structure that holds all mutable context that is shared across all instances
-/// in a store, for example data related to fuel or epochs.
-///
-/// `VMStoreContext`s are one-to-one with `wasmtime::Store`s, the same way that
-/// `VMContext`s are one-to-one with `wasmtime::Instance`s. And the same way
-/// that multiple `wasmtime::Instance`s may be associated with the same
-/// `wasmtime::Store`, multiple `VMContext`s hold a pointer to the same
-/// `VMStoreContext` when they are associated with the same `wasmtime::Store`.
-#[derive(Debug)]
-#[repr(C)]
-pub struct VMStoreContext {
-    // NB: 64-bit integer fields are located first with pointer-sized fields
-    // trailing afterwards. That makes the offsets in this structure easier to
-    // calculate on 32-bit platforms as we don't have to worry about the
-    // alignment of 64-bit integers.
-    //
-    /// Indicator of how much fuel has been consumed and is remaining to
-    /// WebAssembly.
-    ///
-    /// This field is typically negative and increments towards positive. Upon
-    /// turning positive a wasm trap will be generated. This field is only
-    /// modified if wasm is configured to consume fuel.
-    pub fuel_consumed: UnsafeCell<i64>,
-
-    /// Deadline epoch for interruption: if epoch-based interruption
-    /// is enabled and the global (per engine) epoch counter is
-    /// observed to reach or exceed this value, the guest code will
-    /// yield if running asynchronously.
-    pub epoch_deadline: UnsafeCell<u64>,
-
-    /// The "store version".
-    ///
-    /// This is used to test whether stack-frame handles referring to
-    /// suspended stack frames remain valid.
-    ///
-    /// The invariant that this upward-counting number must satisfy
-    /// is: the number must be incremented whenever execution starts
-    /// or resumes in the `Store` or when any stack is
-    /// dropped/freed. That way, if we take a reference to some
-    /// suspended stack frame and track the "version" at the time we
-    /// took that reference, if the version still matches, we can be
-    /// sure that nothing could have unwound the referenced Wasm
-    /// frame.
-    ///
-    /// This version number is incremented in exactly one place: the
-    /// Wasm-to-host trampolines, after return from host code. Note
-    /// that this captures both the normal "return into Wasm" case
-    /// (where Wasm frames can subsequently return normally and thus
-    /// invalidate frames), and the "trap/exception unwinds Wasm
-    /// frames" case, which is done internally via the `raise` libcall
-    /// invoked after the main hostcall returns an error, and after we
-    /// increment this version number.
-    ///
-    /// Note that this also handles the fiber/future-drop case because
-    /// because we *always* return into the trampoline to clean up;
-    /// that trampoline immediately raises an error and uses the
-    /// longjmp-like unwind within Cranelift frames to skip over all
-    /// the guest Wasm frames, but not before it increments the
-    /// store's execution version number.
-    ///
-    /// This field is in use only if guest debugging is enabled.
-    pub execution_version: u64,
-
-    /// Current stack limit of the wasm module.
-    ///
-    /// For more information see `crates/cranelift/src/lib.rs`.
-    pub stack_limit: UnsafeCell<usize>,
-
-    /// The `VMMemoryDefinition` for this store's GC heap.
-    pub gc_heap: UnsafeCell<VMMemoryDefinition>,
-
-    /// The value of the frame pointer register in the trampoline used
-    /// to call from Wasm to the host.
-    ///
-    /// Maintained by our Wasm-to-host trampoline, and cleared just
-    /// before calling into Wasm in `catch_traps`.
-    ///
-    /// This member is `0` when Wasm is actively running and has not called out
-    /// to the host.
-    ///
-    /// Used to find the start of a contiguous sequence of Wasm frames
-    /// when walking the stack. Note that we record the FP of the
-    /// *trampoline*'s frame, not the last Wasm frame, because we need
-    /// to know the SP (bottom of frame) of the last Wasm frame as
-    /// well in case we need to resume to an exception handler in that
-    /// frame. The FP of the last Wasm frame can be recovered by
-    /// loading the saved FP value at this FP address.
-    pub last_wasm_exit_trampoline_fp: UnsafeCell<usize>,
-
-    /// The last Wasm program counter before we called from Wasm to the host.
-    ///
-    /// Maintained by our Wasm-to-host trampoline, and cleared just before
-    /// calling into Wasm in `catch_traps`.
-    ///
-    /// This member is `0` when Wasm is actively running and has not called out
-    /// to the host.
-    ///
-    /// Used when walking a contiguous sequence of Wasm frames.
-    pub last_wasm_exit_pc: UnsafeCell<usize>,
-
-    /// The last host stack pointer before we called into Wasm from the host.
-    ///
-    /// Maintained by our host-to-Wasm trampoline. This member is `0` when Wasm
-    /// is not running, and it's set to nonzero once a host-to-wasm trampoline
-    /// is executed.
-    ///
-    /// When a host function is wrapped into a `wasmtime::Func`, and is then
-    /// called from the host, then this member is not changed meaning that the
-    /// previous activation in pointed to by `last_wasm_exit_trampoline_fp` is
-    /// still the last wasm set of frames on the stack.
-    ///
-    /// This field is saved/restored during fiber suspension/resumption
-    /// resumption as part of `CallThreadState::swap`.
-    ///
-    /// This field is used to find the end of a contiguous sequence of Wasm
-    /// frames when walking the stack. Additionally it's used when a trap is
-    /// raised as part of the set of parameters used to resume in the entry
-    /// trampoline's "catch" block.
-    pub last_wasm_entry_sp: UnsafeCell<usize>,
-
-    /// Same as `last_wasm_entry_sp`, but for the `fp` of the trampoline.
-    pub last_wasm_entry_fp: UnsafeCell<usize>,
-
-    /// The last trap handler from a host-to-wasm entry trampoline on the stack.
-    ///
-    /// This field is configured when the host calls into wasm by the trampoline
-    /// itself. It stores the `pc` of an exception handler suitable to handle
-    /// all traps (or uncaught exceptions).
-    pub last_wasm_entry_trap_handler: UnsafeCell<usize>,
-
-    /// Stack information used by stack switching instructions. See documentation
-    /// on `VMStackChain` for details.
-    pub stack_chain: UnsafeCell<VMStackChain>,
-
-    /// A pointer to the embedder's `T` inside a `Store<T>`, for use with the
-    /// `store-data-address` unsafe intrinsic.
-    pub store_data: VmPtr<()>,
-
-    /// The range, in addresses, of the guard page that is currently in use.
-    ///
-    /// This field is used when signal handlers are run to determine whether a
-    /// faulting address lies within the guard page of an async stack for
-    /// example. If this happens then the signal handler aborts with a stack
-    /// overflow message similar to what would happen had the stack overflow
-    /// happened on the main thread. This field is, by default a null..null
-    /// range indicating that no async guard is in use (aka no fiber). In such a
-    /// situation while this field is read it'll never classify a fault as an
-    /// guard page fault.
-    pub async_guard_range: Range<*mut u8>,
-
-    /// The `context.{get,set}` values for the current thread in the component
-    /// model. This is only used for `component-model-async` and slot[1] is only
-    /// used for `component-model-threading`. Despite the conditional use nature
-    /// this is unconditionally present as it avoids the need to make logic in
-    /// `VMOffsets` conditional.
-    ///
-    /// This is saved/restored when threads are swapped in the component model.
-    ///
-    /// NB: `UnsafeCell` because JIT code writes to the slots.
-    pub component_context: UnsafeCell<[u32; NUM_COMPONENT_CONTEXT_SLOTS]>,
-
-    /// JIT-visible current thread for the component model's sync-to-sync
-    /// adapter fast path.
-    ///
-    /// Like `component_context`, this is unconditionally present to keep
-    /// `VMOffsets` logic unconditional even though it is only used when
-    /// `component-model-async` is enabled.
-    ///
-    /// NB: `UnsafeCell` because JIT code writes to this field.
-    pub current_thread: UnsafeCell<VMLazyThread>,
-}
-
 impl VMStoreContext {
     /// From the current saved trampoline FP, get the FP of the last
     /// Wasm frame. If the current saved trampoline FP is null, return
@@ -1297,11 +1036,6 @@ impl VMStoreContext {
     pub(crate) fn component_context_mut(&mut self) -> &mut [u32; NUM_COMPONENT_CONTEXT_SLOTS] {
         self.component_context.get_mut()
     }
-
-    #[cfg(feature = "component-model-async")]
-    pub(crate) fn current_thread_mut(&mut self) -> &mut VMLazyThread {
-        self.current_thread.get_mut()
-    }
 }
 
 // The `VMStoreContext` type is a pod-type with no destructor, and we don't
@@ -1319,8 +1053,7 @@ impl Default for VMStoreContext {
         VMStoreContext {
             fuel_consumed: UnsafeCell::new(0),
             epoch_deadline: UnsafeCell::new(0),
-            execution_version: 0,
-            stack_limit: UnsafeCell::new(usize::max_value()),
+            stack_limit: UnsafeCell::new(usize::MAX),
             gc_heap: UnsafeCell::new(VMMemoryDefinition {
                 base: NonNull::dangling().into(),
                 current_length: AtomicUsize::new(0),
@@ -1335,6 +1068,9 @@ impl Default for VMStoreContext {
             store_data: VmPtr::dangling(),
             component_context: UnsafeCell::new([0; NUM_COMPONENT_CONTEXT_SLOTS]),
             current_thread: UnsafeCell::new(VMLazyThread::none()),
+            lazy_lenders: VmPtr::dangling(),
+            lazy_lenders_len: UnsafeCell::new(0),
+            recording: 0,
         }
     }
 }
@@ -1345,125 +1081,45 @@ mod test_vmstore_context {
     use core::mem::offset_of;
     use wasmtime_environ::{HostPtr, Module, PtrSize, StaticModuleIndex, VMOffsets};
 
+    /// Check the `VMStoreContext` offsets that `for_each_vm_type!` does *not*
+    /// generate: the offsets reaching into the inlined `gc_heap`.
+    ///
+    /// Every field offset, plus the size and alignment of the type, is already
+    /// checked by the generated `test_vm_type_layouts::vm_store_context`.
     #[test]
-    fn field_offsets() {
+    fn derived_field_offsets() {
         let module = Module::new(StaticModuleIndex::from_u32(0));
         let offsets = VMOffsets::new(HostPtr, &module);
         assert_eq!(
-            offset_of!(VMStoreContext, stack_limit),
-            usize::from(offsets.ptr.vmstore_context_stack_limit())
-        );
-        assert_eq!(
-            offset_of!(VMStoreContext, fuel_consumed),
-            usize::from(offsets.ptr.vmstore_context_fuel_consumed())
-        );
-        assert_eq!(
-            offset_of!(VMStoreContext, epoch_deadline),
-            usize::from(offsets.ptr.vmstore_context_epoch_deadline())
-        );
-        assert_eq!(
-            offset_of!(VMStoreContext, execution_version),
-            usize::from(offsets.ptr.vmstore_context_execution_version())
-        );
-        assert_eq!(
-            offset_of!(VMStoreContext, gc_heap),
-            usize::from(offsets.ptr.vmstore_context_gc_heap())
-        );
-        assert_eq!(
             offset_of!(VMStoreContext, gc_heap) + offset_of!(VMMemoryDefinition, base),
-            usize::from(offsets.ptr.vmstore_context_gc_heap_base())
+            usize::from(offsets.ptr.vm_store_context().gc_heap_base())
         );
         assert_eq!(
             offset_of!(VMStoreContext, gc_heap) + offset_of!(VMMemoryDefinition, current_length),
-            usize::from(offsets.ptr.vmstore_context_gc_heap_current_length())
-        );
-        assert_eq!(
-            offset_of!(VMStoreContext, last_wasm_exit_trampoline_fp),
-            usize::from(offsets.ptr.vmstore_context_last_wasm_exit_trampoline_fp())
-        );
-        assert_eq!(
-            offset_of!(VMStoreContext, last_wasm_exit_pc),
-            usize::from(offsets.ptr.vmstore_context_last_wasm_exit_pc())
-        );
-        assert_eq!(
-            offset_of!(VMStoreContext, last_wasm_entry_fp),
-            usize::from(offsets.ptr.vmstore_context_last_wasm_entry_fp())
-        );
-        assert_eq!(
-            offset_of!(VMStoreContext, last_wasm_entry_sp),
-            usize::from(offsets.ptr.vmstore_context_last_wasm_entry_sp())
-        );
-        assert_eq!(
-            offset_of!(VMStoreContext, last_wasm_entry_trap_handler),
-            usize::from(offsets.ptr.vmstore_context_last_wasm_entry_trap_handler())
-        );
-        assert_eq!(
-            offset_of!(VMStoreContext, stack_chain),
-            usize::from(offsets.ptr.vmstore_context_stack_chain())
-        );
-        assert_eq!(
-            offset_of!(VMStoreContext, store_data),
-            usize::from(offsets.ptr.vmstore_context_store_data())
-        );
-        assert_eq!(
-            offset_of!(VMStoreContext, component_context),
-            usize::from(offsets.ptr.vmstore_context_component_context_slot(0))
-        );
-        assert_eq!(
-            offset_of!(VMStoreContext, current_thread),
-            usize::from(offsets.ptr.vmstore_context_current_thread())
-        );
-
-        // Make sure that the calculation for the size of a slot is also
-        // accurate.
-        let slot_width = offsets.ptr.vmstore_context_component_context_slot(1)
-            - offsets.ptr.vmstore_context_component_context_slot(0);
-        let mut default = VMStoreContext::default();
-        assert_eq!(
-            size_of_val(&default.component_context.get_mut()[0]),
-            usize::from(slot_width)
+            usize::from(offsets.ptr.vm_store_context().gc_heap_current_length())
         );
     }
 }
 
-/// JIT-visible representation of the store's current thread for the component
-/// model, encoded as a single pointer-sized integer so that generated JIT code
-/// can load, store, and compare it with a handful of instructions.
-///
-/// This is the inline fast-path counterpart to the host-side `CurrentThread`: a
-/// fused sync-to-sync adapter records a lazy deferred thread here (a pointer to
-/// a `VMDeferredThread` on its own stack frame) instead of eagerly allocating a
-/// `GuestTask`/`GuestThread` in the host. Host code promotes the deferred
-/// thread into a real one only when it actually needs it; see
-/// `StoreOpaque::force_current_thread`.
-///
-/// This type is a bitpacked equivalent of the following logical `enum`:
-///
-/// ```ignore
-/// enum VMLazyThread {
-///     /// No thread.
-///     None,
-///
-///     /// The lazy thread was promoted and materialized; get it from
-///     /// `ConcurrentState::current_thread`.
-///     Forced,
-///
-///     /// The lazy thread has not been materialized, here is a pointer to the
-///     /// stack-allocated data needed to do force that promotion.
-///     Deferred(*mut VMDeferredThread),
-/// }
-/// ```
-//
-// Bitpacking details:
-//
-// * `None`: `0`
-//
-// * `Forced`: A non-zero value with its low-bit set.
-//
-// * `Deferred`: A non-zero value with its low-bit clear.
-#[derive(Debug, Copy, Clone, PartialEq, Eq)]
-#[repr(transparent)]
-pub struct VMLazyThread(Option<VmPtr<VMDeferredThread>>);
+#[cfg(test)]
+mod test_vm_cont_ref {
+    use wasmtime_environ::PtrSize;
+
+    /// Check the one `VMContRef` property that `for_each_vm_type!` does *not*
+    /// generate an assertion for: that `revision` lands at an eight-aligned
+    /// offset for every target pointer width, not just the host's.
+    ///
+    /// Some 32-bit platforms need it to be 8-byte aligned and some don't, so we
+    /// make sure that it always is, without padding to get there.
+    ///
+    /// Every field offset, plus the size and alignment of the type, is already
+    /// checked by the generated `test_vm_type_layouts::vm_cont_ref`.
+    #[test]
+    fn revision_is_eight_aligned() {
+        assert_eq!(4u8.vm_cont_ref().revision() % 8, 0);
+        assert_eq!(8u8.vm_cont_ref().revision() % 8, 0);
+    }
+}
 
 impl VMLazyThread {
     const _ASSERT_SIZE: () = assert!(
@@ -1477,40 +1133,44 @@ impl VMLazyThread {
 
     /// There is no current thread.
     pub const fn none() -> Self {
-        Self(None)
+        Self { thread: None }
     }
 
     /// A lazy thread that has already been promoted.
     pub const fn forced() -> Self {
-        Self(Some(Self::FORCED))
+        Self {
+            thread: Some(Self::FORCED),
+        }
     }
 
     /// A deferred thread referencing the given on-stack [`VMDeferredThread`].
     pub fn deferred(ptr: NonNull<VMDeferredThread>) -> Self {
         debug_assert_eq!(ptr.addr().get() & Self::FORCED.addr().get(), 0);
-        Self(Some(ptr.into()))
+        Self {
+            thread: Some(ptr.into()),
+        }
     }
 
     /// Returns `true` if there is no current thread.
     pub fn is_none(self) -> bool {
-        self.0.is_none()
+        self.thread.is_none()
     }
 
     /// Returns `true` if a deferred thread has been forced/promoted.
     pub fn is_forced(self) -> bool {
-        self.0.is_some_and(|p| p == Self::FORCED)
+        self.thread.is_some_and(|p| p == Self::FORCED)
     }
 
     /// Returns `true` if this is a deferred thread (i.e. neither `None` nor
     /// forced).
     pub fn is_deferred(self) -> bool {
-        self.0.is_some_and(|p| p != Self::FORCED)
+        self.thread.is_some_and(|p| p != Self::FORCED)
     }
 
     /// Returns the deferred [`VMDeferredThread`] pointer if this is a deferred
     /// thread.
     pub fn as_deferred(self) -> Option<VmPtr<VMDeferredThread>> {
-        self.0
+        self.thread
             .and_then(|p| if p == Self::FORCED { None } else { Some(p) })
     }
 }
@@ -1522,73 +1182,8 @@ mod test_vmlazy_thread {
     #[test]
     fn vmlazy_thread_forced() {
         assert_eq!(
-            VMLazyThread::forced().0.unwrap().addr().get(),
+            VMLazyThread::forced().thread.unwrap().addr().get(),
             usize::try_from(wasmtime_environ::VM_LAZY_THREAD_FORCED).unwrap()
-        );
-    }
-}
-
-/// A deferred component-model thread.
-///
-/// This is an on-stack record pushed by a fused sync-to-sync adapter's fast
-/// path to defer the work that the `enter_sync_call` libcall would otherwise do
-/// eagerly.
-///
-/// The adapter allocates one of these in its own stack frame, links the
-/// previous current-thread value to it via `parent`, and finally points
-/// `VMStoreContext::current_thread` at it. When host code actually needs the
-/// real thread, it walks the `parent` chain to materialize thread state (see
-/// `StoreOpaque::force_current_thread`).
-#[derive(Debug)]
-#[repr(C)]
-pub struct VMDeferredThread {
-    /// The previous value of `VMStoreContext::current_thread`.
-    pub parent: VMLazyThread,
-    /// The caller component instance (a deferred `enter_sync_call` argument).
-    pub caller_instance: u32,
-    /// Whether the callee is async-lifted (a deferred `enter_sync_call` arg).
-    pub callee_async: u32,
-    /// The callee component instance (a deferred `enter_sync_call` argument).
-    pub callee_instance: u32,
-    /// The caller thread's `context.{get,set}` slots, saved on entry and
-    /// restored on the fast-path exit (or recovered while forcing).
-    pub saved_context: [u32; NUM_COMPONENT_CONTEXT_SLOTS],
-}
-
-#[cfg(test)]
-mod test_vmdeferred_thread {
-    use super::*;
-    use core::mem::offset_of;
-    use wasmtime_environ::{HostPtr, Module, PtrSize, StaticModuleIndex, VMOffsets};
-
-    #[test]
-    fn deferred_thread_field_offsets() {
-        let module = Module::new(StaticModuleIndex::from_u32(0));
-        let offsets = VMOffsets::new(HostPtr, &module);
-        let ptr = offsets.ptr;
-        assert_eq!(
-            offset_of!(VMDeferredThread, parent),
-            usize::from(ptr.vmdeferred_thread_parent())
-        );
-        assert_eq!(
-            offset_of!(VMDeferredThread, caller_instance),
-            usize::from(ptr.vmdeferred_thread_caller_instance())
-        );
-        assert_eq!(
-            offset_of!(VMDeferredThread, callee_async),
-            usize::from(ptr.vmdeferred_thread_callee_async())
-        );
-        assert_eq!(
-            offset_of!(VMDeferredThread, callee_instance),
-            usize::from(ptr.vmdeferred_thread_callee_instance())
-        );
-        assert_eq!(
-            offset_of!(VMDeferredThread, saved_context),
-            usize::from(ptr.vmdeferred_thread_saved_context(0))
-        );
-        assert_eq!(
-            size_of::<VMDeferredThread>(),
-            usize::from(ptr.size_of_vmdeferred_thread())
         );
     }
 }
@@ -1612,7 +1207,7 @@ impl VMContext {
     #[inline]
     pub unsafe fn from_opaque(opaque: NonNull<VMOpaqueContext>) -> NonNull<VMContext> {
         // Note that in general the offset of the "magic" field is stored in
-        // `VMOffsets::vmctx_magic`. Given though that this is a sanity check
+        // `VMContext::magic`. Given though that this is a sanity check
         // about converting this pointer to another type we ideally don't want
         // to read the offset from potentially corrupt memory. Instead it would
         // be better to catch errors here as soon as possible.

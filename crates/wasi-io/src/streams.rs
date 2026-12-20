@@ -34,7 +34,6 @@ pub trait InputStream: Pollable {
     /// read.
     async fn blocking_read(&mut self, size: usize) -> StreamResult<Bytes> {
         if size == 0 {
-            self.ready().await;
             return self.read(size);
         }
 
@@ -170,6 +169,13 @@ pub trait OutputStream: Pollable {
     ///
     /// Note that this method does not block.
     ///
+    /// Additionally note that this method controls the allowed allocation size
+    /// of other methods. For example `write_zeroes` will allow up to the
+    /// allowance of `check_write` and will allocate that many zeroes currently.
+    /// This should not be an overly-large value as otherwise guests will be
+    /// able to force the host to perform such an allocation. This number is
+    /// typicall ~64k for WASI streams at this time.
+    ///
     /// # Errors
     ///
     /// Returns an [`StreamError`] if:
@@ -273,12 +279,20 @@ impl Pollable for Box<dyn OutputStream> {
     async fn ready(&mut self) {
         (**self).ready().await
     }
+
+    fn type_name(&self) -> &'static str {
+        (**self).type_name()
+    }
 }
 
 #[async_trait::async_trait]
 impl Pollable for Box<dyn InputStream> {
     async fn ready(&mut self) {
         (**self).ready().await
+    }
+
+    fn type_name(&self) -> &'static str {
+        (**self).type_name()
     }
 }
 

@@ -156,6 +156,7 @@ impl CodeMemory {
         let mut func_name_data = 0..0;
         let mut info_data = 0..0;
         let mut wasm_dwarf = 0..0;
+        let mut constants = 0..0;
         let mut wasm_bytecode = 0..0;
         let mut wasm_bytecode_ends = 0..0;
         for section_header in sections.iter() {
@@ -202,7 +203,10 @@ impl CodeMemory {
                 ".text" => {
                     text = range;
 
-                    if section_header.sh_flags(endian) & obj::SH_WASMTIME_NOT_EXECUTED != 0 {
+                    if section_header
+                        .sh_flags(endian)
+                        .contains(obj::SH_WASMTIME_NOT_EXECUTED)
+                    {
                         needs_executable = false;
                     }
                 }
@@ -217,6 +221,7 @@ impl CodeMemory {
                 obj::ELF_NAME_DATA => func_name_data = range,
                 obj::ELF_WASMTIME_INFO => info_data = range,
                 obj::ELF_WASMTIME_DWARF => wasm_dwarf = range,
+                obj::ELF_WASMTIME_CONSTANTS => constants = range,
                 obj::ELF_WASMTIME_WASM_BYTECODE => wasm_bytecode = range,
                 obj::ELF_WASMTIME_WASM_BYTECODE_ENDS => wasm_bytecode_ends = range,
 
@@ -239,6 +244,13 @@ impl CodeMemory {
         // Silence unused `mut` warning.
         #[cfg(not(has_host_compiler_backend))]
         let _ = &mut unwind;
+
+        // The code refers to the constants with PC-relative offsets, so their
+        // section must directly follow `.text`.
+        ensure!(
+            constants.is_empty() || constants.start == text.end,
+            "the constants section does not directly follow the text section",
+        );
 
         // Ensure that the exception table is well-formed. This parser
         // construction is cheap: it reads the header and validates
@@ -486,6 +498,17 @@ impl CodeMemory {
             //   to the platform's requirements.
             let text_addr = text.as_ptr() as usize;
             assert_eq!(text_addr & (mem.required_alignment() - 1), 0);
+
+            // Native aarch64 code uses `adrp`-based page-relative relocations
+            // within the text section which are only correct if the text
+            // section starts on a 4KiB boundary. Memory from `mmap` is always
+            // page-aligned, but custom code memory might not be.
+            if cfg!(target_arch = "aarch64") {
+                ensure!(
+                    text_addr % 4096 == 0,
+                    "text section is not 4KiB-aligned in memory"
+                );
+            }
 
             // The custom code memory handler will ensure the
             // memory is executable and also handle icache

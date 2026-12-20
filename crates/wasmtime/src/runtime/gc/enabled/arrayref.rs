@@ -8,12 +8,12 @@ use crate::vm::{self, VMArrayRef, VMGcHeader};
 use crate::{AnyRef, FieldType};
 use crate::{
     ArrayType, AsContext, AsContextMut, EqRef, GcHeapOutOfMemory, GcRefImpl, GcRootIndex, HeapType,
-    OwnedRooted, RefType, Rooted, Val, ValRaw, ValType, WasmTy,
+    OwnedRooted, RefType, Rooted, Val, ValRaw, ValType, WasmTy, bail_bug,
     prelude::*,
-    store::{AutoAssertNoGc, StoreContextMut, StoreOpaque},
+    store::{AutoAssertNoGc, StoreContext, StoreOpaque},
 };
 use core::mem::{self, MaybeUninit};
-use wasmtime_environ::{GcArrayLayout, GcLayout, VMGcKind, VMSharedTypeIndex};
+use wasmtime_environ::{GcArrayLayout, VMGcKind, VMSharedTypeIndex};
 
 /// An allocator for a particular Wasm GC array type.
 ///
@@ -285,6 +285,10 @@ impl ArrayRef {
     /// If the given `elem` value's type does not match the `allocator`'s array
     /// type's element type, an error is returned.
     ///
+    /// If the `elem` value holds a GC reference that is not rooted, an error is
+    /// returned, since allocating may collect garbage; see
+    /// [`Val::ensure_rooted`].
+    ///
     /// If the allocation cannot be satisfied because the GC heap is currently
     /// out of memory, then a [`GcHeapOutOfMemory<()>`][crate::GcHeapOutOfMemory]
     /// error is returned. The allocation might succeed on a second attempt if
@@ -337,6 +341,10 @@ impl ArrayRef {
     /// If the given `elem` value's type does not match the `allocator`'s array
     /// type's element type, an error is returned.
     ///
+    /// If the `elem` value holds a GC reference that is not rooted, an error is
+    /// returned, since allocating may collect garbage; see
+    /// [`Val::ensure_rooted`].
+    ///
     /// If the allocation cannot be satisfied because the GC heap is currently
     /// out of memory, then a [`GcHeapOutOfMemory<()>`][crate::GcHeapOutOfMemory]
     /// error is returned. The allocation might succeed on a second attempt if
@@ -377,6 +385,8 @@ impl ArrayRef {
         len: u32,
         asyncness: Asyncness,
     ) -> Result<Rooted<ArrayRef>> {
+        // Allocation may collect garbage, so the element must be rooted.
+        elem.validate_rooted().context("unrooted element value")?;
         store
             .retry_after_gc_async(limiter, (), asyncness, |store, ()| {
                 Self::new_from_iter(store, allocator, RepeatN(elem, len))
@@ -407,18 +417,19 @@ impl ArrayRef {
             .context("unrecoverable error when allocating new `arrayref`")?
             .map_err(|n| GcHeapOutOfMemory::new((), n))?;
 
-        // Type check the elements against the element type.
-        for elem in elems.clone() {
-            elem.ensure_matches_ty(store, allocator.ty.element_type().unpack())
-                .context("element type mismatch")?;
-        }
-
         // From this point on, if we get any errors, then the array is not
         // fully initialized, so we need to eagerly deallocate it before the
         // next GC where the collector might try to interpret one of the
         // uninitialized fields as a GC reference.
         let mut store = AutoAssertNoGc::new(store);
         match (|| {
+            // Type check the elements here, rather than before allocating, so
+            // that oversized arrays fail without visiting every element.
+            for elem in elems.clone() {
+                elem.ensure_matches_ty(&store, allocator.ty.element_type().unpack())
+                    .context("element type mismatch")?;
+            }
+
             let elem_ty = allocator.ty.element_type();
             for (i, elem) in elems.enumerate() {
                 let i = u32::try_from(i)?;
@@ -454,6 +465,10 @@ impl ArrayRef {
     ///
     /// If any of the `elems` values' type does not match the `allocator`'s
     /// array type's element type, an error is returned.
+    ///
+    /// If any of the `elems` values holds a GC reference that is not rooted, an error is
+    /// returned, since allocating may collect garbage; see
+    /// [`Val::ensure_rooted`].
     ///
     /// If the allocation cannot be satisfied because the GC heap is currently
     /// out of memory, then a [`GcHeapOutOfMemory<()>`][crate::GcHeapOutOfMemory]
@@ -509,6 +524,10 @@ impl ArrayRef {
     /// If any of the `elems` values' type does not match the `allocator`'s
     /// array type's element type, an error is returned.
     ///
+    /// If any of the `elems` values holds a GC reference that is not rooted, an error is
+    /// returned, since allocating may collect garbage; see
+    /// [`Val::ensure_rooted`].
+    ///
     /// If the allocation cannot be satisfied because the GC heap is currently
     /// out of memory, then a [`GcHeapOutOfMemory<()>`][crate::GcHeapOutOfMemory]
     /// error is returned. The allocation might succeed on a second attempt if
@@ -539,6 +558,10 @@ impl ArrayRef {
         elems: &[Val],
         asyncness: Asyncness,
     ) -> Result<Rooted<ArrayRef>> {
+        // Allocation may collect garbage, so the elements must be rooted.
+        for elem in elems {
+            elem.validate_rooted().context("unrooted element value")?;
+        }
         store
             .retry_after_gc_async(limiter, (), asyncness, |store, ()| {
                 Self::new_from_iter(store, allocator, elems.iter())
@@ -679,15 +702,15 @@ impl ArrayRef {
             .context("unrecoverable error when allocating new `arrayref`")?
             .map_err(|n| GcHeapOutOfMemory::new((), n))?;
 
-        let mut store = AutoAssertNoGc::new(store);
-        let data = store
-            .require_gc_store_mut()?
-            .gc_object_data(arrayref.as_gc_ref())?;
-        let copied = data.copy_from_slice(layout.base_size, elems);
-
         // If the copy failed then the array is not fully initialized, so we
         // must eagerly deallocate it before the next GC.
-        match copied {
+        let mut store = AutoAssertNoGc::new(store);
+        match (|| {
+            store
+                .require_gc_store_mut()?
+                .gc_object_data_mut(arrayref.as_gc_ref())?
+                .copy_from_slice(layout.base_size, elems)
+        })() {
             Ok(()) => Ok(Rooted::new(&mut store, arrayref.into())),
             Err(e) => {
                 store
@@ -769,7 +792,10 @@ impl ArrayRef {
     pub(crate) fn _ty(&self, store: &StoreOpaque) -> Result<ArrayType> {
         assert!(self.comes_from_same_store(store));
         let index = self.type_index(store)?;
-        Ok(ArrayType::from_shared_type_index(store.engine(), index))
+        match ArrayType::from_shared_type_index(store.engine(), index) {
+            Some(ty) => Ok(ty),
+            None => bail_bug!("invalid array type index"),
+        }
     }
 
     /// Does this `arrayref` match the given type?
@@ -823,7 +849,7 @@ impl ArrayRef {
         let gc_ref = self.inner.try_gc_ref(store)?;
         debug_assert!({
             let header = store.require_gc_store()?.header(gc_ref)?;
-            header.kind().matches(VMGcKind::ArrayRef)
+            header.matches_kind(VMGcKind::ArrayRef)
         });
         let arrayref = gc_ref.as_arrayref_unchecked();
         arrayref.len(store)
@@ -834,6 +860,12 @@ impl ArrayRef {
     /// Note that `i8` and `i16` element values are zero-extended into
     /// `Val::I32(_)`s.
     ///
+    /// GC references are returned as unrooted references
+    /// ([`MaybeRooted::Unrooted`](crate::MaybeRooted::Unrooted)), valid until
+    /// the store's GC heap next changes; root them with
+    /// [`Val::ensure_rooted`] or [`Val::ensure_all_rooted`] to keep them for
+    /// longer.
+    ///
     /// # Errors
     ///
     /// Return an error if this reference has been unrooted.
@@ -843,23 +875,22 @@ impl ArrayRef {
     /// Panics if this reference is associated with a different store.
     pub fn elems<'a, T: 'static>(
         &'a self,
-        store: impl Into<StoreContextMut<'a, T>>,
+        store: impl Into<StoreContext<'a, T>>,
     ) -> Result<impl ExactSizeIterator<Item = Val> + 'a> {
         self._elems(store.into().0)
     }
 
     pub(crate) fn _elems<'a>(
         &'a self,
-        store: &'a mut StoreOpaque,
+        store: &'a StoreOpaque,
     ) -> Result<impl ExactSizeIterator<Item = Val> + 'a> {
         assert!(self.comes_from_same_store(store));
-        let store = AutoAssertNoGc::new(store);
 
-        let gc_ref = self.inner.try_gc_ref(&store)?;
+        let gc_ref = self.inner.try_gc_ref(store)?;
         let header = store.require_gc_store()?.header(gc_ref)?;
-        debug_assert!(header.kind().matches(VMGcKind::ArrayRef));
+        debug_assert!(header.matches_kind(VMGcKind::ArrayRef));
 
-        let len = self._len(&store)?;
+        let len = self._len(store)?;
 
         return Ok(Elems {
             arrayref: self,
@@ -868,14 +899,14 @@ impl ArrayRef {
             len,
         });
 
-        struct Elems<'a, 'b> {
+        struct Elems<'a> {
             arrayref: &'a ArrayRef,
-            store: AutoAssertNoGc<'b>,
+            store: &'a StoreOpaque,
             index: u32,
             len: u32,
         }
 
-        impl Iterator for Elems<'_, '_> {
+        impl Iterator for Elems<'_> {
             type Item = Val;
 
             #[inline]
@@ -886,7 +917,7 @@ impl ArrayRef {
                     return None;
                 }
                 self.index += 1;
-                self.arrayref._get(&mut self.store, i).ok()
+                self.arrayref._get(self.store, i).ok()
             }
 
             #[inline]
@@ -897,7 +928,7 @@ impl ArrayRef {
             }
         }
 
-        impl ExactSizeIterator for Elems<'_, '_> {
+        impl ExactSizeIterator for Elems<'_> {
             #[inline]
             fn len(&self) -> usize {
                 let len = self.len - self.index;
@@ -906,31 +937,23 @@ impl ArrayRef {
         }
     }
 
-    fn header<'a>(&self, store: &'a AutoAssertNoGc<'_>) -> Result<&'a VMGcHeader> {
+    fn header<'a>(&self, store: &'a StoreOpaque) -> Result<&'a VMGcHeader> {
         assert!(self.comes_from_same_store(&store));
         let gc_ref = self.inner.try_gc_ref(store)?;
         Ok(store.require_gc_store()?.header(gc_ref)?)
     }
 
-    fn arrayref<'a>(&self, store: &'a AutoAssertNoGc<'_>) -> Result<&'a VMArrayRef> {
+    fn arrayref<'a>(&self, store: &'a StoreOpaque) -> Result<&'a VMArrayRef> {
         assert!(self.comes_from_same_store(&store));
         let gc_ref = self.inner.try_gc_ref(store)?;
-        debug_assert!(self.header(store)?.kind().matches(VMGcKind::ArrayRef));
+        debug_assert!(self.header(store)?.matches_kind(VMGcKind::ArrayRef));
         Ok(gc_ref.as_arrayref_unchecked())
     }
 
-    pub(crate) fn layout(&self, store: &AutoAssertNoGc<'_>) -> Result<GcArrayLayout> {
+    pub(crate) fn layout(&self, store: &StoreOpaque) -> Result<GcArrayLayout> {
         assert!(self.comes_from_same_store(&store));
         let type_index = self.type_index(store)?;
-        let layout = store
-            .engine()
-            .signatures()
-            .layout(type_index)
-            .expect("array types should have GC layouts");
-        match layout {
-            GcLayout::Array(a) => Ok(a),
-            GcLayout::Struct(_) => unreachable!(),
-        }
+        super::gc_array_layout(store.engine(), type_index)
     }
 
     fn field_ty(&self, store: &StoreOpaque) -> Result<FieldType> {
@@ -943,6 +966,12 @@ impl ArrayRef {
     /// Note that `i8` and `i16` field values are zero-extended into
     /// `Val::I32(_)`s.
     ///
+    /// GC references are returned as unrooted references
+    /// ([`MaybeRooted::Unrooted`](crate::MaybeRooted::Unrooted)), valid until
+    /// the store's GC heap next changes; root them with
+    /// [`Val::ensure_rooted`] or [`Val::ensure_all_rooted`] to keep them for
+    /// longer.
+    ///
     /// # Errors
     ///
     /// Returns an `Err(_)` if the index is out of bounds or this reference has
@@ -951,17 +980,16 @@ impl ArrayRef {
     /// # Panics
     ///
     /// Panics if this reference is associated with a different store.
-    pub fn get(&self, mut store: impl AsContextMut, index: u32) -> Result<Val> {
-        let mut store = AutoAssertNoGc::new(store.as_context_mut().0);
-        self._get(&mut store, index)
+    pub fn get(&self, store: impl AsContext, index: u32) -> Result<Val> {
+        self._get(store.as_context().0, index)
     }
 
-    pub(crate) fn _get(&self, store: &mut AutoAssertNoGc<'_>, index: u32) -> Result<Val> {
+    pub(crate) fn _get(&self, store: &StoreOpaque, index: u32) -> Result<Val> {
         assert!(
             self.comes_from_same_store(store),
             "attempted to use an array with the wrong store",
         );
-        let arrayref = self.arrayref(store)?.unchecked_copy();
+        let arrayref = self.arrayref(store)?;
         let field_ty = self.field_ty(store)?;
         let layout = self.layout(store)?;
         let len = arrayref.len(store)?;
@@ -1004,6 +1032,9 @@ impl ArrayRef {
             value.comes_from_same_store(store),
             "attempted to use a value with the wrong store",
         );
+        value
+            .validate_rooted()
+            .with_context(|| format!("cannot set element {index}: unrooted value"))?;
 
         let mut store = AutoAssertNoGc::new(store);
 
@@ -1032,8 +1063,11 @@ impl ArrayRef {
     pub(crate) fn type_index(&self, store: &StoreOpaque) -> Result<VMSharedTypeIndex> {
         let gc_ref = self.inner.try_gc_ref(store)?;
         let header = store.require_gc_store()?.header(gc_ref)?;
-        debug_assert!(header.kind().matches(VMGcKind::ArrayRef));
-        Ok(header.ty().expect("arrayrefs should have concrete types"))
+        debug_assert!(header.matches_kind(VMGcKind::ArrayRef));
+        match header.ty() {
+            Some(ty) => Ok(ty),
+            None => bail_bug!("arrayrefs should have concrete types"),
+        }
     }
 
     /// Create a new `Rooted<ArrayRef>` from the given GC reference.
@@ -1045,7 +1079,7 @@ impl ArrayRef {
         store: &mut AutoAssertNoGc<'_>,
         gc_ref: VMGcRef,
     ) -> Rooted<Self> {
-        debug_assert!(gc_ref.is_arrayref(&*store.unwrap_gc_store().gc_heap));
+        debug_assert!(gc_ref.is_arrayref(&**store.unwrap_gc_store().gc_heap.get()));
         Rooted::new(store, gc_ref)
     }
 }
@@ -1085,7 +1119,6 @@ unsafe impl WasmTy for Rooted<ArrayRef> {
             | HeapType::ConcreteCont(_)
             | HeapType::Exn
             | HeapType::NoExn
-            | HeapType::ConcreteExn(_)
             | HeapType::None => bail!(
                 "type mismatch: expected `(ref {ty})`, got `(ref {})`",
                 self._ty(store)?,
@@ -1185,7 +1218,6 @@ unsafe impl WasmTy for OwnedRooted<ArrayRef> {
             | HeapType::ConcreteCont(_)
             | HeapType::Exn
             | HeapType::NoExn
-            | HeapType::ConcreteExn(_)
             | HeapType::None => bail!(
                 "type mismatch: expected `(ref {ty})`, got `(ref {})`",
                 self._ty(store)?,

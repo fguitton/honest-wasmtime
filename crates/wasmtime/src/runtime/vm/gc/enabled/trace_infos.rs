@@ -6,7 +6,8 @@
 
 use crate::hash_map::{Entry, HashMap};
 use crate::module::RegisteredModuleId;
-use crate::vm::{GcStoreTraceState, NopHasher, TraceInfo};
+use crate::vm::{GcStoreTraceState, TraceInfo};
+use crate::{bail_bug, prelude::*};
 use wasmtime_environ::{ModuleInternedTypeIndex, VMSharedTypeIndex};
 
 #[derive(Clone, Copy)]
@@ -18,7 +19,7 @@ enum TraceInfoLoc {
 /// A map from GC type indices to where their tracing information can be found.
 #[derive(Default)]
 pub(super) struct TraceInfos {
-    map: HashMap<VMSharedTypeIndex, TraceInfoLoc, NopHasher>,
+    map: HashMap<VMSharedTypeIndex, TraceInfoLoc, foldhash::fast::FixedState>,
 }
 
 impl TraceInfos {
@@ -35,14 +36,16 @@ impl TraceInfos {
         self.map.clear();
     }
 
-    /// Lookup trace information for `ty`, panicking if it can't be found.
+    /// Lookup trace information for `ty`.
     pub fn trace_info<'a>(
         &mut self,
         ty: &VMSharedTypeIndex,
         state: &'a GcStoreTraceState<'_>,
-    ) -> &'a TraceInfo {
-        self.trace_info_(ty, state)
-            .unwrap_or_else(|| panic!("failed to find trace information for {ty:?}"))
+    ) -> Result<&'a TraceInfo> {
+        match self.trace_info_(ty, state) {
+            Some(info) => Ok(info),
+            None => bail_bug!("failed to find trace information for {ty:?}"),
+        }
     }
 
     fn trace_info_<'a>(

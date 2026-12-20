@@ -64,7 +64,7 @@
 use crate::cli::WasiCliView as _;
 use crate::clocks::WasiClocksView as _;
 use crate::filesystem::WasiFilesystemView as _;
-use crate::filesystem::sys;
+use crate::filesystem::primitives;
 use crate::p2::bindings::{
     cli::{
         stderr::Host as _, stdin::Host as _, stdout::Host as _, terminal_input, terminal_output,
@@ -76,8 +76,7 @@ use crate::p2::bindings::{
 use crate::p2::{FsError, IsATTY};
 use crate::{ResourceTable, WasiCtx, WasiCtxView, WasiView};
 use std::collections::{BTreeMap, BTreeSet, HashSet, btree_map};
-use std::mem::{self, size_of, size_of_val};
-use std::slice;
+use std::mem::{self, size_of};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use wasmtime::component::Resource;
@@ -166,7 +165,7 @@ impl WasiP1Ctx {
 
     /// Assumes the host is going to copy all of `array` in which case a
     /// corresponding amount of fuel is consumed to ensure it's not too large.
-    fn consume_fuel_for_array<T>(&mut self, array: wiggle::GuestPtr<[T]>) -> Result<()> {
+    pub(crate) fn consume_fuel_for_array<T>(&mut self, array: wiggle::GuestPtr<[T]>) -> Result<()> {
         let byte_size = usize::try_from(array.len())?
             .checked_mul(size_of::<T>())
             .ok_or(types::Errno::Overflow)?;
@@ -280,6 +279,14 @@ impl BlockingMode {
         input_stream: Resource<streams::InputStream>,
         max_size: usize,
     ) -> Result<Vec<u8>, types::Error> {
+        // For zero-length reads, the `read` man page says that it may or may
+        // not check for errors, and `pread` apparently just immediately returns
+        // zero while maybe validating things like an offset. Just return 0 here
+        // for now. Note that this doesn't naturally fall out of falling-through
+        // due to the `Intr`-return below.
+        if max_size == 0 {
+            return Ok(Vec::new());
+        }
         let max_size = max_size.try_into().unwrap_or(u64::MAX);
         match streams::HostInputStream::blocking_read(host, input_stream, max_size).await {
             Ok(r) if r.is_empty() => Err(types::Errno::Intr.into()),
@@ -653,13 +660,17 @@ impl WasiP1Ctx {
                 drop(t);
                 let f = self.table.get(&fd)?.file()?;
 
-                let do_write = move |f: &cap_std::fs::File, buf: &[u8]| match (append, write) {
+                let do_write = move |f: &std::fs::File, buf: &[u8]| match (append, write) {
                     // Note that this is implementing Linux semantics of
                     // `pwrite` where the offset is ignored if the file was
                     // opened in append mode.
-                    (true, _) => sys::append_cursor_unspecified(f, &buf),
-                    (false, FdWrite::At(pos)) => sys::write_at_cursor_unspecified(f, &buf, pos),
-                    (false, FdWrite::AtCur) => sys::write_at_cursor_unspecified(f, &buf, pos),
+                    (true, _) => primitives::append_cursor_unspecified(f, &buf),
+                    (false, FdWrite::At(pos)) => {
+                        primitives::write_at_cursor_unspecified(f, &buf, pos)
+                    }
+                    (false, FdWrite::AtCur) => {
+                        primitives::write_at_cursor_unspecified(f, &buf, pos)
+                    }
                 };
 
                 let nwritten = match f.as_blocking_file() {
@@ -1691,7 +1702,7 @@ impl wasi_snapshot_preview1::WasiSnapshotPreview1 for WasiP1Ctx {
                     // when the current thread can block and additionally wasm
                     // memory isn't shared.
                     (Some(file), Some(mut buf)) => {
-                        sys::read_at_cursor_unspecified(file, &mut buf, pos)
+                        primitives::read_at_cursor_unspecified(file, &mut buf, pos)
                             .map_err(|e| StreamError::LastOperationFailed(e.into()))?
                     }
                     // ... otherwise fall back to performing the read on a
@@ -1703,7 +1714,7 @@ impl wasi_snapshot_preview1::WasiSnapshotPreview1 for WasiP1Ctx {
                         let buf = file
                             .run_blocking(move |file| -> Result<_, types::Error> {
                                 let bytes_read =
-                                    sys::read_at_cursor_unspecified(file, &mut buf, pos)
+                                    primitives::read_at_cursor_unspecified(file, &mut buf, pos)
                                         .map_err(|e| StreamError::LastOperationFailed(e.into()))?;
                                 buf.truncate(bytes_read);
                                 Ok(buf)
@@ -1962,19 +1973,19 @@ impl wasi_snapshot_preview1::WasiSnapshotPreview1 for WasiP1Ctx {
         let head = [
             (
                 types::Dirent {
-                    d_next: 1u64.to_le(),
-                    d_ino: dir_metadata_hash.lower.to_le(),
+                    d_next: 1u64,
+                    d_ino: dir_metadata_hash.lower,
                     d_type: types::Filetype::Directory,
-                    d_namlen: 1u32.to_le(),
+                    d_namlen: 1u32,
                 },
                 ".".into(),
             ),
             (
                 types::Dirent {
-                    d_next: 2u64.to_le(),
-                    d_ino: dir_metadata_hash.lower.to_le(), // NOTE: incorrect, but legacy implementation returns `fd` inode here
+                    d_next: 2u64,
+                    d_ino: dir_metadata_hash.lower, // NOTE: incorrect, but legacy implementation returns `fd` inode here
                     d_type: types::Filetype::Directory,
-                    d_namlen: 2u32.to_le(),
+                    d_namlen: 2u32,
                 },
                 "..".into(),
             ),
@@ -1997,36 +2008,27 @@ impl wasi_snapshot_preview1::WasiSnapshotPreview1 for WasiP1Ctx {
             let d_namlen: u32 = name.len().try_into().map_err(|_| types::Errno::Overflow)?;
             dir.push((
                 types::Dirent {
-                    d_next: d_next.to_le(),
-                    d_ino: metadata_hash.lower.to_le(),
-                    d_type, // endian-invariant
-                    d_namlen: d_namlen.to_le(),
+                    d_next,
+                    d_ino: metadata_hash.lower,
+                    d_type,
+                    d_namlen,
                 },
                 name,
             ))
         }
 
-        // assume that `types::Dirent` size always fits in `u32`
-        const DIRENT_SIZE: u32 = size_of::<types::Dirent>() as _;
-        assert_eq!(
-            types::Dirent::guest_size(),
-            DIRENT_SIZE,
-            "Dirent guest repr and host repr should match"
-        );
         let mut buf = buf;
         let mut cap = buf_len;
+        let mut dirent = vec![0; types::Dirent::guest_size() as usize];
         for (ref entry, path) in head.into_iter().chain(dir.into_iter()).skip(cookie) {
             let mut path = path.into_bytes();
-            assert_eq!(
-                1,
-                size_of_val(&entry.d_type),
-                "Dirent member d_type should be endian-invariant"
-            );
-            let entry_len = cap.min(DIRENT_SIZE);
-            let entry = entry as *const _ as _;
-            let entry = unsafe { slice::from_raw_parts(entry, entry_len as _) };
+            dirent[0..8].copy_from_slice(entry.d_next.to_le_bytes().as_slice());
+            dirent[8..16].copy_from_slice(entry.d_ino.to_le_bytes().as_slice());
+            dirent[16..20].copy_from_slice(entry.d_namlen.to_le_bytes().as_slice());
+            dirent[20..21].copy_from_slice((entry.d_type as u8).to_le_bytes().as_slice());
+            let entry_len = cap.min(types::Dirent::guest_size());
             cap = cap.checked_sub(entry_len).unwrap();
-            buf = write_bytes(memory, buf, entry)?;
+            buf = write_bytes(memory, buf, &dirent[..entry_len as usize])?;
             if cap == 0 {
                 return Ok(buf_len);
             }
@@ -2307,7 +2309,7 @@ impl wasi_snapshot_preview1::WasiSnapshotPreview1 for WasiP1Ctx {
         path: GuestPtr<str>,
     ) -> Result<(), types::Error> {
         let dirfd = self.get_dir_fd(dirfd)?;
-        let path = memory.as_cow_str(path)?.into_owned();
+        let path = self.read_string(memory, path)?;
         self.filesystem()
             .unlink_file_at(dirfd.borrowed(), path)
             .await?;
@@ -2479,6 +2481,24 @@ impl wasi_snapshot_preview1::WasiSnapshotPreview1 for WasiP1Ctx {
             .map_err(types::Error::trap)?
             .into_iter()
             .collect();
+
+        // While `Drop` below does a version of this, this executes in the
+        // normal case to be able to call the `async drop` methods on these
+        // resources in case any synchronization is needed there.
+        while let Some(p) = temp.pollables.pop() {
+            use wasmtime_wasi_io::bindings::wasi::io::poll::HostPollable;
+            temp.ctx.table.drop(p).map_err(types::Error::trap)?;
+        }
+        while let Some(s) = temp.inputs.pop() {
+            streams::HostInputStream::drop(&mut temp.ctx.table, s)
+                .await
+                .map_err(types::Error::trap)?;
+        }
+        while let Some(s) = temp.outputs.pop() {
+            streams::HostOutputStream::drop(&mut temp.ctx.table, s)
+                .await
+                .map_err(types::Error::trap)?;
+        }
         drop(temp);
 
         let mut count: types::Size = 0;

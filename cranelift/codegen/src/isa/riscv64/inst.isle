@@ -96,11 +96,11 @@
 
     ;; A pseudo-instruction that captures register arguments in vregs.
     (Args
-      (args VecArgPair))
+      (args BoxedSliceArgPair))
 
     ;; A pseudo-instruction that moves vregs to return registers.
     (Rets
-      (rets VecRetPair))
+      (rets BoxedSliceRetPair))
 
     (Ret)
 
@@ -453,8 +453,12 @@
   (FcvtFmtLu) ;; fcvt.{fmt}.lu
   (FmvXFmt) ;; fmv.x.{fmt}
   (FmvFmtX) ;; fmv.{fmt}.x
+  (FcvtSH) ;; fcvt.s.h
+  (FcvtHS) ;; fcvt.h.s
   (FcvtSD) ;; fcvt.s.d
   (FcvtDS) ;; fcvt.d.s
+  (FcvtDH) ;; fcvt.d.h
+  (FcvtHD) ;; fcvt.h.d
 
   ;; Zfa Extension
   (Fround) ;; fround.{fmt}
@@ -1076,6 +1080,11 @@
 (decl ty_supported_vec (Type) Type)
 (extern extractor ty_supported_vec ty_supported_vec)
 
+;; Some vector operations only need the bit representation to be supported.
+;; Check support using the corresponding integer vector type.
+(decl ty_supported_vec_repr (Type) Type)
+(extern extractor ty_supported_vec_repr ty_supported_vec_repr)
+
 ;; Helper that matches types which are stored in a pair of integer registers (I128 and F128)
 (decl ty_reg_pair (Type) Type)
 (extern extractor ty_reg_pair ty_reg_pair)
@@ -1430,13 +1439,29 @@
 (decl rv_fmvdx (XReg) FReg)
 (rule (rv_fmvdx r) (fpu_rr (FpuOPRR.FmvFmtX) $F64 (FRM.RNE) r))
 
-;; Helper for emitting the `fcvt.d.s` ("Float Convert Double to Single") instruction.
+;; Helper for emitting the `fcvt.s.h` ("Float Convert Half to Single") instruction.
+(decl rv_fcvtsh (FReg) FReg)
+(rule (rv_fcvtsh rs1) (fpu_rr (FpuOPRR.FcvtSH) $F32 (FRM.RNE) rs1))
+
+;; Helper for emitting the `fcvt.h.s` ("Float Convert Single to Half") instruction.
+(decl rv_fcvths (FRM FReg) FReg)
+(rule (rv_fcvths frm rs1) (fpu_rr (FpuOPRR.FcvtHS) $F16 frm rs1))
+
+;; Helper for emitting the `fcvt.d.s` ("Float Convert Single to Double") instruction.
 (decl rv_fcvtds (FReg) FReg)
 (rule (rv_fcvtds rs1) (fpu_rr (FpuOPRR.FcvtDS) $F64 (FRM.RNE) rs1))
 
-;; Helper for emitting the `fcvt.s.d` ("Float Convert Single to Double") instruction.
+;; Helper for emitting the `fcvt.s.d` ("Float Convert Double to Single") instruction.
 (decl rv_fcvtsd (FRM FReg) FReg)
 (rule (rv_fcvtsd frm rs1) (fpu_rr (FpuOPRR.FcvtSD) $F32 frm rs1))
+
+;; Helper for emitting the `fcvt.d.h` ("Float Convert Half to Double") instruction.
+(decl rv_fcvtdh (FReg) FReg)
+(rule (rv_fcvtdh rs1) (fpu_rr (FpuOPRR.FcvtDH) $F64 (FRM.RNE) rs1))
+
+;; Helper for emitting the `fcvt.h.d` ("Float Convert Double to Half") instruction.
+(decl rv_fcvthd (FRM FReg) FReg)
+(rule (rv_fcvthd frm rs1) (fpu_rr (FpuOPRR.FcvtHD) $F16 frm rs1))
 
 ;; Helper for emitting the `fcvt.s.w` instruction.
 (decl rv_fcvtsw (FRM XReg) FReg)
@@ -2956,10 +2981,10 @@
 ;; Note that non-64-bit types need to be extended since the upper bits from
 ;; Cranelift's point of view are undefined. Favor a zero extension for 8-bit
 ;; types because that's a single `andi` instruction, but favor sign-extension
-;; for 16 and 32-bit types because many RISC-V which operate on the low 32-bits.
+;; for 16 and 32-bit types because many RISC-V impls operate on the low 32-bits
+;; of registers sign-extend the results.
 ;; Additionally the base 64-bit ISA has a single instruction for sign-extending
 ;; from 32 to 64-bits which makes that a bit cheaper if used.
-;; of registers sign-extend the results.
 (rule 0 (is_nonzero_cmp val @ (value_type (fits_in_64 _)))
   (cmp_nez (sext val)))
 (rule 1 (is_nonzero_cmp val @ (value_type $I8))
@@ -3044,13 +3069,13 @@
 ;; and int-to-float bitcasts, so this can only recurse once.
 (decl rec gen_bitcast (Reg Type Type) Reg)
 
-(rule 9 (gen_bitcast r (ty_supported_float_size $F16) (ty_supported_vec _)) (if-let false (has_zvfh)) (rv_vfmv_sf r (vstate_from_type $F32)))
-(rule 8 (gen_bitcast r (ty_supported_vec ty) (ty_supported_float_size $F16)) (if-let false (has_zvfh)) (gen_bitcast (gen_bitcast r ty $I16) $I16 $F16))
-(rule 7 (gen_bitcast r (ty_supported_float_min src_ty) (ty_supported_vec _)) (rv_vfmv_sf r src_ty))
-(rule 6 (gen_bitcast r (ty_supported_vec _) (ty_supported_float_min dst_ty)) (rv_vfmv_fs r dst_ty))
+(rule 9 (gen_bitcast r (ty_supported_float_size $F16) (ty_supported_vec_repr _)) (if-let false (has_zvfh)) (rv_vfmv_sf r (vstate_from_type $F32)))
+(rule 8 (gen_bitcast r (ty_supported_vec_repr ty) (ty_supported_float_size $F16)) (if-let false (has_zvfh)) (gen_bitcast (gen_bitcast r ty $I16) $I16 $F16))
+(rule 7 (gen_bitcast r (ty_supported_float_min src_ty) (ty_supported_vec_repr _)) (rv_vfmv_sf r src_ty))
+(rule 6 (gen_bitcast r (ty_supported_vec_repr _) (ty_supported_float_min dst_ty)) (rv_vfmv_fs r dst_ty))
 
-(rule 5 (gen_bitcast r (ty_int_ref_scalar_64_extract src_ty) (ty_supported_vec _)) (rv_vmv_sx r src_ty))
-(rule 4 (gen_bitcast r (ty_supported_vec _) (ty_int_ref_scalar_64_extract dst_ty)) (rv_vmv_xs r dst_ty))
+(rule 5 (gen_bitcast r (ty_int_ref_scalar_64_extract src_ty) (ty_supported_vec_repr _)) (rv_vmv_sx r src_ty))
+(rule 4 (gen_bitcast r (ty_supported_vec_repr _) (ty_int_ref_scalar_64_extract dst_ty)) (rv_vmv_xs r dst_ty))
 (rule 3 (gen_bitcast r (ty_supported_float_min $F16) $I16) (rv_fmvxh r))
 (rule 2 (gen_bitcast r (ty_supported_float_size $F16) $I16) (rv_fmvxw r))
 (rule 2 (gen_bitcast r (ty_supported_float_size $F32) $I32) (rv_fmvxw r))
@@ -3065,7 +3090,7 @@
 (rule 0 (gen_bitcast r $I64 (ty_supported_float_size $F64)) (rv_fmvdx r))
 (rule -1 (gen_bitcast r (ty_supported_float_size _) (ty_supported_float_size _)) r)
 (rule -2 (gen_bitcast r (ty_int_ref_scalar_64_extract _) (ty_int_ref_scalar_64_extract _)) r)
-(rule -3 (gen_bitcast r (ty_supported_vec _) (ty_supported_vec _)) r)
+(rule -3 (gen_bitcast r (ty_supported_vec_repr _) (ty_supported_vec_repr _)) r)
 
 (decl move_f_to_x (FReg Type) XReg)
 (rule (move_f_to_x r ty) (gen_bitcast r ty (float_int_of_same_size ty)))

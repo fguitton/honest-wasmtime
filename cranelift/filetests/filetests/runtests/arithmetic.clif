@@ -10,6 +10,17 @@ target pulley32be
 target pulley64
 target pulley64be
 
+set opt_level=speed
+target aarch64
+target s390x
+target x86_64
+target riscv64 has_m
+target riscv64 has_c has_zcb
+target pulley32
+target pulley32be
+target pulley64
+target pulley64be
+
 function %add_i64(i64, i64) -> i64 {
 block0(v0: i64,v1: i64):
     v2 = iadd v0, v1
@@ -1065,3 +1076,1689 @@ block0(v0: i64):
 ; run: %fold_bnot_iadd_neg_const_i64_rt(7) == -1
 ; run: %fold_bnot_iadd_neg_const_i64_rt(-1) == 7
 ; run: %fold_bnot_iadd_neg_const_i64_rt(0x80000000_00000000) == 0x80000000_00000006
+
+function %fold_isub_minus_one_lhs_to_bnot_i32_rt(i32) -> i32 fast {
+block0(v0: i32):
+    v1 = iconst.i32 -1
+    v2 = isub v1, v0
+    return v2
+}
+
+; run: %fold_isub_minus_one_lhs_to_bnot_i32_rt(0) == -1
+; run: %fold_isub_minus_one_lhs_to_bnot_i32_rt(1) == -2
+; run: %fold_isub_minus_one_lhs_to_bnot_i32_rt(-1) == 0
+; run: %fold_isub_minus_one_lhs_to_bnot_i32_rt(0x7fffffff) == 0x80000000
+
+function %isub_ishl_ineg_rt(i32, i32, i32) -> i32 fast {
+block0(v0: i32, v1: i32, v2: i32):
+    v3 = ineg v1
+    v4 = ishl v3, v2
+    v5 = isub v0, v4
+    return v5
+}
+
+; run: %isub_ishl_ineg_rt(0, 0, 0) == 0
+; run: %isub_ishl_ineg_rt(5, 3, 1) == 11
+; run: %isub_ishl_ineg_rt(10, -2, 4) == -22
+; run: %isub_ishl_ineg_rt(0x80000000, 1, 31) == 0
+; run: %isub_ishl_ineg_rt(7, 1, 32) == 8
+
+function %imul_smax_ineg_rt(i32) -> i32 fast {
+block0(v0: i32):
+    v1 = ineg v0
+    v2 = smax v1, v0
+    v3 = imul v2, v2
+    return v3
+}
+
+; run: %imul_smax_ineg_rt(0) == 0
+; run: %imul_smax_ineg_rt(1) == 1
+; run: %imul_smax_ineg_rt(-1) == 1
+; run: %imul_smax_ineg_rt(0x7fffffff) == 1
+; run: %imul_smax_ineg_rt(0x80000000) == 0
+
+function %imul_umax_ineg_rt(i32) -> i32 fast {
+block0(v0: i32):
+    v1 = ineg v0
+    v2 = umax v1, v0
+    v3 = imul v2, v2
+    return v3
+}
+
+; run: %imul_umax_ineg_rt(0) == 0
+; run: %imul_umax_ineg_rt(1) == 1
+; run: %imul_umax_ineg_rt(-1) == 1
+; run: %imul_umax_ineg_rt(0x7fffffff) == 1
+; run: %imul_umax_ineg_rt(0x80000000) == 0
+
+function %sub_mask_i32(i32) -> i32 {
+block0(v0: i32):
+    v1 = iconst.i32 15
+    v2 = band v0, v1
+    v3 = isub v0, v2
+    return v3
+}
+; run: %sub_mask_i32(0) == 0
+; run: %sub_mask_i32(1) == 0
+; run: %sub_mask_i32(15) == 0
+; run: %sub_mask_i32(16) == 16
+; run: %sub_mask_i32(31) == 16
+; run: %sub_mask_i32(-1) == -16
+; run: %sub_mask_i32(2147483647) == 2147483632
+; run: %sub_mask_i32(-2147483648) == -2147483648
+
+function %sub_mask_i64(i64) -> i64 {
+block0(v0: i64):
+    v1 = iconst.i64 15
+    v2 = band v0, v1
+    v3 = isub v0, v2
+    return v3
+}
+; run: %sub_mask_i64(0) == 0
+; run: %sub_mask_i64(1) == 0
+; run: %sub_mask_i64(15) == 0
+; run: %sub_mask_i64(16) == 16
+; run: %sub_mask_i64(31) == 16
+; run: %sub_mask_i64(-1) == -16
+; run: %sub_mask_i64(9223372036854775807) == 9223372036854775792
+; run: %sub_mask_i64(-9223372036854775808) == -9223372036854775808
+
+function %sub_offsets_i32(i32, i32) -> i32 {
+block0(v0: i32, v1: i32):
+    v2 = iconst.i32 5
+    v3 = iconst.i32 7
+    v4 = iadd v0, v2
+    v5 = iadd v1, v3
+    v6 = isub v4, v5
+    return v6
+}
+; run: %sub_offsets_i32(0, 0) == -2
+; run: %sub_offsets_i32(10, 3) == 5
+; run: %sub_offsets_i32(-1, 2) == -5
+; run: %sub_offsets_i32(-2147483648, 0) == 2147483646
+; run: %sub_offsets_i32(2147483647, -1) == 2147483646
+; run: %sub_offsets_i32(2147483647, -2147483648) == -3
+
+function %sub_offsets_i64(i64, i64) -> i64 {
+block0(v0: i64, v1: i64):
+    v2 = iconst.i64 5
+    v3 = iconst.i64 7
+    v4 = iadd v0, v2
+    v5 = iadd v1, v3
+    v6 = isub v4, v5
+    return v6
+}
+; run: %sub_offsets_i64(0, 0) == -2
+; run: %sub_offsets_i64(10, 3) == 5
+; run: %sub_offsets_i64(-1, 2) == -5
+; run: %sub_offsets_i64(-9223372036854775808, 0) == 9223372036854775806
+; run: %sub_offsets_i64(9223372036854775807, -1) == 9223372036854775806
+; run: %sub_offsets_i64(9223372036854775807, -9223372036854775808) == -3
+
+function %add_sub_offsets_i32(i32, i32) -> i32 {
+block0(v0: i32, v1: i32):
+    v2 = iconst.i32 5
+    v3 = iconst.i32 7
+    v4 = iadd v0, v2
+    v5 = isub v3, v1
+    v6 = iadd v4, v5
+    return v6
+}
+; run: %add_sub_offsets_i32(0, 0) == 12
+; run: %add_sub_offsets_i32(10, 3) == 19
+; run: %add_sub_offsets_i32(-1, 2) == 9
+; run: %add_sub_offsets_i32(-2147483648, 0) == -2147483636
+; run: %add_sub_offsets_i32(2147483647, -1) == -2147483636
+; run: %add_sub_offsets_i32(2147483647, -2147483648) == 11
+
+function %add_sub_offsets_i64(i64, i64) -> i64 {
+block0(v0: i64, v1: i64):
+    v2 = iconst.i64 5
+    v3 = iconst.i64 7
+    v4 = iadd v0, v2
+    v5 = isub v3, v1
+    v6 = iadd v4, v5
+    return v6
+}
+; run: %add_sub_offsets_i64(0, 0) == 12
+; run: %add_sub_offsets_i64(10, 3) == 19
+; run: %add_sub_offsets_i64(-1, 2) == 9
+; run: %add_sub_offsets_i64(-9223372036854775808, 0) == -9223372036854775796
+; run: %add_sub_offsets_i64(9223372036854775807, -1) == -9223372036854775796
+; run: %add_sub_offsets_i64(9223372036854775807, -9223372036854775808) == 11
+
+function %add_sub_mask_i32(i32, i32) -> i32 {
+block0(v0: i32, v1: i32):
+    v2 = iconst.i32 15
+    v3 = band v1, v2
+    v4 = isub v0, v3
+    v5 = iadd v4, v1
+    return v5
+}
+; run: %add_sub_mask_i32(0, 0) == 0
+; run: %add_sub_mask_i32(0, 31) == 16
+; run: %add_sub_mask_i32(1, 31) == 17
+; run: %add_sub_mask_i32(-1, -1) == -17
+; run: %add_sub_mask_i32(2147483647, 16) == -2147483633
+; run: %add_sub_mask_i32(-2147483648, -1) == 2147483632
+
+function %add_sub_mask_i64(i64, i64) -> i64 {
+block0(v0: i64, v1: i64):
+    v2 = iconst.i64 15
+    v3 = band v1, v2
+    v4 = isub v0, v3
+    v5 = iadd v4, v1
+    return v5
+}
+; run: %add_sub_mask_i64(0, 0) == 0
+; run: %add_sub_mask_i64(0, 31) == 16
+; run: %add_sub_mask_i64(1, 31) == 17
+; run: %add_sub_mask_i64(-1, -1) == -17
+; run: %add_sub_mask_i64(9223372036854775807, 16) == -9223372036854775793
+; run: %add_sub_mask_i64(-9223372036854775808, -1) == 9223372036854775792
+
+function %mul_shift_plus_one_i32(i32, i32) -> i32 {
+block0(v0: i32, v1: i32):
+    v2 = iconst.i32 1
+    v3 = ishl v2, v0
+    v4 = iadd v3, v2
+    v5 = imul v4, v1
+    return v5
+}
+; run: %mul_shift_plus_one_i32(0, 3) == 6
+; run: %mul_shift_plus_one_i32(1, 3) == 9
+; run: %mul_shift_plus_one_i32(31, 1) == -2147483647
+; run: %mul_shift_plus_one_i32(31, 2) == 2
+; run: %mul_shift_plus_one_i32(32, 3) == 6
+; run: %mul_shift_plus_one_i32(33, -7) == -21
+; run: %mul_shift_plus_one_i32(-1, -1) == 2147483647
+; run: %mul_shift_plus_one_i32(1, 2147483647) == 2147483645
+
+function %mul_shift_plus_one_i64(i64, i64) -> i64 {
+block0(v0: i64, v1: i64):
+    v2 = iconst.i64 1
+    v3 = ishl v2, v0
+    v4 = iadd v3, v2
+    v5 = imul v4, v1
+    return v5
+}
+; run: %mul_shift_plus_one_i64(0, 3) == 6
+; run: %mul_shift_plus_one_i64(1, 3) == 9
+; run: %mul_shift_plus_one_i64(63, 1) == -9223372036854775807
+; run: %mul_shift_plus_one_i64(63, 2) == 2
+; run: %mul_shift_plus_one_i64(64, 3) == 6
+; run: %mul_shift_plus_one_i64(65, -7) == -21
+; run: %mul_shift_plus_one_i64(-1, -1) == 9223372036854775807
+; run: %mul_shift_plus_one_i64(1, 9223372036854775807) == 9223372036854775805
+
+function %sub_offsets_wrap_i8(i8, i8) -> i8 {
+block0(v0: i8, v1: i8):
+    v2 = iconst.i8 100
+    v3 = iconst.i8 -100
+    v4 = iadd v0, v2
+    v5 = iadd v1, v3
+    v6 = isub v4, v5
+    return v6
+}
+; run: %sub_offsets_wrap_i8(0, 0) == -56
+; run: %sub_offsets_wrap_i8(10, 3) == -49
+; run: %sub_offsets_wrap_i8(-1, 2) == -59
+; run: %sub_offsets_wrap_i8(-128, 0) == 72
+; run: %sub_offsets_wrap_i8(127, -1) == 72
+; run: %sub_offsets_wrap_i8(127, -128) == -57
+
+function %add_sub_offsets_wrap_i8(i8, i8) -> i8 {
+block0(v0: i8, v1: i8):
+    v2 = iconst.i8 100
+    v3 = iconst.i8 100
+    v4 = iadd v0, v2
+    v5 = isub v3, v1
+    v6 = iadd v4, v5
+    return v6
+}
+; run: %add_sub_offsets_wrap_i8(0, 0) == -56
+; run: %add_sub_offsets_wrap_i8(10, 3) == -49
+; run: %add_sub_offsets_wrap_i8(-1, 2) == -59
+; run: %add_sub_offsets_wrap_i8(-128, 0) == 72
+; run: %add_sub_offsets_wrap_i8(127, -1) == 72
+; run: %add_sub_offsets_wrap_i8(127, -128) == -57
+
+function %sub_mask_noncontiguous_i8(i8) -> i8 {
+block0(v0: i8):
+    v1 = iconst.i8 0xaa
+    v2 = band v0, v1
+    v3 = isub v0, v2
+    return v3
+}
+; run: %sub_mask_noncontiguous_i8(0) == 0
+; run: %sub_mask_noncontiguous_i8(1) == 1
+; run: %sub_mask_noncontiguous_i8(15) == 5
+; run: %sub_mask_noncontiguous_i8(16) == 16
+; run: %sub_mask_noncontiguous_i8(31) == 21
+; run: %sub_mask_noncontiguous_i8(-1) == 85
+; run: %sub_mask_noncontiguous_i8(127) == 85
+; run: %sub_mask_noncontiguous_i8(-128) == 0
+
+function %add_sub_offsets_commuted_i32(i32, i32) -> i32 {
+block0(v0: i32, v1: i32):
+    v2 = iconst.i32 5
+    v3 = iconst.i32 7
+    v4 = iadd v0, v2
+    v5 = isub v3, v1
+    v6 = iadd v5, v4
+    return v6
+}
+; run: %add_sub_offsets_commuted_i32(0, 0) == 12
+; run: %add_sub_offsets_commuted_i32(10, 3) == 19
+; run: %add_sub_offsets_commuted_i32(-1, 2) == 9
+; run: %add_sub_offsets_commuted_i32(-2147483648, 0) == -2147483636
+; run: %add_sub_offsets_commuted_i32(2147483647, -1) == -2147483636
+; run: %add_sub_offsets_commuted_i32(2147483647, -2147483648) == 11
+
+function %add_sub_offsets_commuted_i64(i64, i64) -> i64 {
+block0(v0: i64, v1: i64):
+    v2 = iconst.i64 5
+    v3 = iconst.i64 7
+    v4 = iadd v0, v2
+    v5 = isub v3, v1
+    v6 = iadd v5, v4
+    return v6
+}
+; run: %add_sub_offsets_commuted_i64(0, 0) == 12
+; run: %add_sub_offsets_commuted_i64(10, 3) == 19
+; run: %add_sub_offsets_commuted_i64(-1, 2) == 9
+; run: %add_sub_offsets_commuted_i64(-9223372036854775808, 0) == -9223372036854775796
+; run: %add_sub_offsets_commuted_i64(9223372036854775807, -1) == -9223372036854775796
+; run: %add_sub_offsets_commuted_i64(9223372036854775807, -9223372036854775808) == 11
+
+function %add_sub_mask_commuted_i32(i32, i32) -> i32 {
+block0(v0: i32, v1: i32):
+    v2 = iconst.i32 15
+    v3 = band v1, v2
+    v4 = isub v0, v3
+    v5 = iadd v1, v4
+    return v5
+}
+; run: %add_sub_mask_commuted_i32(0, 0) == 0
+; run: %add_sub_mask_commuted_i32(0, 31) == 16
+; run: %add_sub_mask_commuted_i32(1, 31) == 17
+; run: %add_sub_mask_commuted_i32(-1, -1) == -17
+; run: %add_sub_mask_commuted_i32(2147483647, 16) == -2147483633
+; run: %add_sub_mask_commuted_i32(-2147483648, -1) == 2147483632
+
+function %add_sub_mask_commuted_i64(i64, i64) -> i64 {
+block0(v0: i64, v1: i64):
+    v2 = iconst.i64 15
+    v3 = band v1, v2
+    v4 = isub v0, v3
+    v5 = iadd v1, v4
+    return v5
+}
+; run: %add_sub_mask_commuted_i64(0, 0) == 0
+; run: %add_sub_mask_commuted_i64(0, 31) == 16
+; run: %add_sub_mask_commuted_i64(1, 31) == 17
+; run: %add_sub_mask_commuted_i64(-1, -1) == -17
+; run: %add_sub_mask_commuted_i64(9223372036854775807, 16) == -9223372036854775793
+; run: %add_sub_mask_commuted_i64(-9223372036854775808, -1) == 9223372036854775792
+
+function %mul_shift_plus_one_commuted_i32(i32, i32) -> i32 {
+block0(v0: i32, v1: i32):
+    v2 = iconst.i32 1
+    v3 = ishl v2, v0
+    v4 = iadd v3, v2
+    v5 = imul v1, v4
+    return v5
+}
+; run: %mul_shift_plus_one_commuted_i32(0, 3) == 6
+; run: %mul_shift_plus_one_commuted_i32(1, 3) == 9
+; run: %mul_shift_plus_one_commuted_i32(31, 1) == -2147483647
+; run: %mul_shift_plus_one_commuted_i32(31, 2) == 2
+; run: %mul_shift_plus_one_commuted_i32(32, 3) == 6
+; run: %mul_shift_plus_one_commuted_i32(33, -7) == -21
+; run: %mul_shift_plus_one_commuted_i32(-1, -1) == 2147483647
+; run: %mul_shift_plus_one_commuted_i32(1, 2147483647) == 2147483645
+
+function %mul_shift_plus_one_commuted_i64(i64, i64) -> i64 {
+block0(v0: i64, v1: i64):
+    v2 = iconst.i64 1
+    v3 = ishl v2, v0
+    v4 = iadd v3, v2
+    v5 = imul v1, v4
+    return v5
+}
+; run: %mul_shift_plus_one_commuted_i64(0, 3) == 6
+; run: %mul_shift_plus_one_commuted_i64(1, 3) == 9
+; run: %mul_shift_plus_one_commuted_i64(63, 1) == -9223372036854775807
+; run: %mul_shift_plus_one_commuted_i64(63, 2) == 2
+; run: %mul_shift_plus_one_commuted_i64(64, 3) == 6
+; run: %mul_shift_plus_one_commuted_i64(65, -7) == -21
+; run: %mul_shift_plus_one_commuted_i64(-1, -1) == 9223372036854775807
+; run: %mul_shift_plus_one_commuted_i64(1, 9223372036854775807) == 9223372036854775805
+
+function %sub_constant_offsets_i32(i32, i32) -> i32 {
+block0(v0: i32, v1: i32):
+    v2 = iconst.i32 5
+    v3 = iconst.i32 7
+    v4 = isub v2, v0
+    v5 = isub v3, v1
+    v6 = isub v4, v5
+    return v6
+}
+; run: %sub_constant_offsets_i32(0, 0) == -2
+; run: %sub_constant_offsets_i32(10, 3) == -9
+; run: %sub_constant_offsets_i32(-1, 2) == 1
+; run: %sub_constant_offsets_i32(-2147483648, 0) == 2147483646
+; run: %sub_constant_offsets_i32(2147483647, -1) == 2147483646
+; run: %sub_constant_offsets_i32(2147483647, -2147483648) == -1
+
+function %sub_constant_offsets_i64(i64, i64) -> i64 {
+block0(v0: i64, v1: i64):
+    v2 = iconst.i64 5
+    v3 = iconst.i64 7
+    v4 = isub v2, v0
+    v5 = isub v3, v1
+    v6 = isub v4, v5
+    return v6
+}
+; run: %sub_constant_offsets_i64(0, 0) == -2
+; run: %sub_constant_offsets_i64(10, 3) == -9
+; run: %sub_constant_offsets_i64(-1, 2) == 1
+; run: %sub_constant_offsets_i64(-9223372036854775808, 0) == 9223372036854775806
+; run: %sub_constant_offsets_i64(9223372036854775807, -1) == 9223372036854775806
+; run: %sub_constant_offsets_i64(9223372036854775807, -9223372036854775808) == -1
+
+function %sub_sub_offsets_i32(i32, i32) -> i32 {
+block0(v0: i32, v1: i32):
+    v2 = iconst.i32 5
+    v3 = iconst.i32 7
+    v4 = isub v0, v2
+    v5 = isub v1, v3
+    v6 = isub v4, v5
+    return v6
+}
+; run: %sub_sub_offsets_i32(0, 0) == 2
+; run: %sub_sub_offsets_i32(10, 3) == 9
+; run: %sub_sub_offsets_i32(-1, 2) == -1
+; run: %sub_sub_offsets_i32(-2147483648, 0) == -2147483646
+; run: %sub_sub_offsets_i32(2147483647, -1) == -2147483646
+; run: %sub_sub_offsets_i32(2147483647, -2147483648) == 1
+
+function %sub_sub_offsets_i64(i64, i64) -> i64 {
+block0(v0: i64, v1: i64):
+    v2 = iconst.i64 5
+    v3 = iconst.i64 7
+    v4 = isub v0, v2
+    v5 = isub v1, v3
+    v6 = isub v4, v5
+    return v6
+}
+; run: %sub_sub_offsets_i64(0, 0) == 2
+; run: %sub_sub_offsets_i64(10, 3) == 9
+; run: %sub_sub_offsets_i64(-1, 2) == -1
+; run: %sub_sub_offsets_i64(-9223372036854775808, 0) == -9223372036854775806
+; run: %sub_sub_offsets_i64(9223372036854775807, -1) == -9223372036854775806
+; run: %sub_sub_offsets_i64(9223372036854775807, -9223372036854775808) == 1
+
+function %add_sub_left_mask_i32(i32, i32) -> i32 {
+block0(v0: i32, v1: i32):
+    v2 = iconst.i32 15
+    v3 = band v0, v2
+    v4 = iadd v0, v1
+    v5 = isub v4, v3
+    return v5
+}
+; run: %add_sub_left_mask_i32(0, 0) == 0
+; run: %add_sub_left_mask_i32(0, 31) == 31
+; run: %add_sub_left_mask_i32(1, 31) == 31
+; run: %add_sub_left_mask_i32(-1, -1) == -17
+; run: %add_sub_left_mask_i32(2147483647, 16) == -2147483648
+; run: %add_sub_left_mask_i32(-2147483648, -1) == 2147483647
+
+function %add_sub_left_mask_i64(i64, i64) -> i64 {
+block0(v0: i64, v1: i64):
+    v2 = iconst.i64 15
+    v3 = band v0, v2
+    v4 = iadd v0, v1
+    v5 = isub v4, v3
+    return v5
+}
+; run: %add_sub_left_mask_i64(0, 0) == 0
+; run: %add_sub_left_mask_i64(0, 31) == 31
+; run: %add_sub_left_mask_i64(1, 31) == 31
+; run: %add_sub_left_mask_i64(-1, -1) == -17
+; run: %add_sub_left_mask_i64(9223372036854775807, 16) == -9223372036854775808
+; run: %add_sub_left_mask_i64(-9223372036854775808, -1) == 9223372036854775807
+
+function %add_sub_right_mask_i32(i32, i32) -> i32 {
+block0(v0: i32, v1: i32):
+    v2 = iconst.i32 15
+    v3 = band v1, v2
+    v4 = iadd v0, v1
+    v5 = isub v4, v3
+    return v5
+}
+; run: %add_sub_right_mask_i32(0, 0) == 0
+; run: %add_sub_right_mask_i32(0, 31) == 16
+; run: %add_sub_right_mask_i32(1, 31) == 17
+; run: %add_sub_right_mask_i32(-1, -1) == -17
+; run: %add_sub_right_mask_i32(2147483647, 16) == -2147483633
+; run: %add_sub_right_mask_i32(-2147483648, -1) == 2147483632
+
+function %add_sub_right_mask_i64(i64, i64) -> i64 {
+block0(v0: i64, v1: i64):
+    v2 = iconst.i64 15
+    v3 = band v1, v2
+    v4 = iadd v0, v1
+    v5 = isub v4, v3
+    return v5
+}
+; run: %add_sub_right_mask_i64(0, 0) == 0
+; run: %add_sub_right_mask_i64(0, 31) == 16
+; run: %add_sub_right_mask_i64(1, 31) == 17
+; run: %add_sub_right_mask_i64(-1, -1) == -17
+; run: %add_sub_right_mask_i64(9223372036854775807, 16) == -9223372036854775793
+; run: %add_sub_right_mask_i64(-9223372036854775808, -1) == 9223372036854775792
+
+function %sub_constant_offsets_wrap_i8(i8, i8) -> i8 {
+block0(v0: i8, v1: i8):
+    v2 = iconst.i8 100
+    v3 = iconst.i8 -100
+    v4 = isub v2, v0
+    v5 = isub v3, v1
+    v6 = isub v4, v5
+    return v6
+}
+; run: %sub_constant_offsets_wrap_i8(0, 0) == -56
+; run: %sub_constant_offsets_wrap_i8(10, 3) == -63
+; run: %sub_constant_offsets_wrap_i8(-1, 2) == -53
+; run: %sub_constant_offsets_wrap_i8(-128, 0) == 72
+; run: %sub_constant_offsets_wrap_i8(127, -1) == 72
+; run: %sub_constant_offsets_wrap_i8(127, -128) == -55
+
+function %sub_sub_offsets_wrap_i8(i8, i8) -> i8 {
+block0(v0: i8, v1: i8):
+    v2 = iconst.i8 100
+    v3 = iconst.i8 -100
+    v4 = isub v0, v2
+    v5 = isub v1, v3
+    v6 = isub v4, v5
+    return v6
+}
+; run: %sub_sub_offsets_wrap_i8(0, 0) == 56
+; run: %sub_sub_offsets_wrap_i8(10, 3) == 63
+; run: %sub_sub_offsets_wrap_i8(-1, 2) == 53
+; run: %sub_sub_offsets_wrap_i8(-128, 0) == -72
+; run: %sub_sub_offsets_wrap_i8(127, -1) == -72
+; run: %sub_sub_offsets_wrap_i8(127, -128) == 55
+
+function %transplant_41834_i8(i8, i8) -> i8 {
+block0(v0: i8, v1: i8):
+    v2 = band v0, v1
+    v3 = ineg v2
+    v4 = iadd v3, v0
+    return v4
+}
+; run: %transplant_41834_i8(-128, -128) == 0
+; run: %transplant_41834_i8(-128, -86) == 0
+; run: %transplant_41834_i8(-128, 0) == -128
+; run: %transplant_41834_i8(-86, -86) == 0
+; run: %transplant_41834_i8(-86, 9) == -94
+; run: %transplant_41834_i8(-1, -1) == 0
+; run: %transplant_41834_i8(-1, 0) == -1
+; run: %transplant_41834_i8(-1, 85) == -86
+; run: %transplant_41834_i8(0, -128) == 0
+; run: %transplant_41834_i8(0, -1) == 0
+; run: %transplant_41834_i8(0, 0) == 0
+; run: %transplant_41834_i8(0, 1) == 0
+; run: %transplant_41834_i8(0, 127) == 0
+; run: %transplant_41834_i8(1, 0) == 1
+; run: %transplant_41834_i8(1, 1) == 0
+; run: %transplant_41834_i8(1, 127) == 0
+; run: %transplant_41834_i8(2, 0) == 2
+; run: %transplant_41834_i8(2, 2) == 0
+; run: %transplant_41834_i8(7, 2) == 5
+; run: %transplant_41834_i8(7, 7) == 0
+; run: %transplant_41834_i8(8, 8) == 0
+; run: %transplant_41834_i8(8, 13) == 0
+; run: %transplant_41834_i8(9, 9) == 0
+; run: %transplant_41834_i8(9, 42) == 1
+; run: %transplant_41834_i8(13, 1) == 12
+; run: %transplant_41834_i8(13, 13) == 0
+; run: %transplant_41834_i8(42, -1) == 0
+; run: %transplant_41834_i8(42, 42) == 0
+; run: %transplant_41834_i8(85, 8) == 85
+; run: %transplant_41834_i8(85, 85) == 0
+; run: %transplant_41834_i8(127, 0) == 127
+; run: %transplant_41834_i8(127, 7) == 120
+; run: %transplant_41834_i8(127, 127) == 0
+
+function %transplant_41834_i64(i64, i64) -> i64 {
+block0(v0: i64, v1: i64):
+    v2 = band v0, v1
+    v3 = ineg v2
+    v4 = iadd v3, v0
+    return v4
+}
+; run: %transplant_41834_i64(-9223372036854775808, -9223372036854775808) == 0
+; run: %transplant_41834_i64(-9223372036854775808, -6148914691236517206) == 0
+; run: %transplant_41834_i64(-9223372036854775808, 0) == -9223372036854775808
+; run: %transplant_41834_i64(-6148914691236517206, -6148914691236517206) == 0
+; run: %transplant_41834_i64(-6148914691236517206, 65) == -6148914691236517206
+; run: %transplant_41834_i64(-1, -1) == 0
+; run: %transplant_41834_i64(-1, 0) == -1
+; run: %transplant_41834_i64(-1, 6148914691236517205) == -6148914691236517206
+; run: %transplant_41834_i64(0, -9223372036854775808) == 0
+; run: %transplant_41834_i64(0, -1) == 0
+; run: %transplant_41834_i64(0, 0) == 0
+; run: %transplant_41834_i64(0, 1) == 0
+; run: %transplant_41834_i64(0, 9223372036854775807) == 0
+; run: %transplant_41834_i64(1, 0) == 1
+; run: %transplant_41834_i64(1, 1) == 0
+; run: %transplant_41834_i64(1, 9223372036854775807) == 0
+; run: %transplant_41834_i64(2, 0) == 2
+; run: %transplant_41834_i64(2, 2) == 0
+; run: %transplant_41834_i64(13, 1) == 12
+; run: %transplant_41834_i64(13, 13) == 0
+; run: %transplant_41834_i64(42, -1) == 0
+; run: %transplant_41834_i64(42, 42) == 0
+; run: %transplant_41834_i64(63, 2) == 61
+; run: %transplant_41834_i64(63, 63) == 0
+; run: %transplant_41834_i64(64, 13) == 64
+; run: %transplant_41834_i64(64, 64) == 0
+; run: %transplant_41834_i64(65, 42) == 65
+; run: %transplant_41834_i64(65, 65) == 0
+; run: %transplant_41834_i64(6148914691236517205, 64) == 6148914691236517141
+; run: %transplant_41834_i64(6148914691236517205, 6148914691236517205) == 0
+; run: %transplant_41834_i64(9223372036854775807, 0) == 9223372036854775807
+; run: %transplant_41834_i64(9223372036854775807, 63) == 9223372036854775744
+; run: %transplant_41834_i64(9223372036854775807, 9223372036854775807) == 0
+
+function %transplant_41835_i8(i8, i8) -> i8 {
+block0(v0: i8, v1: i8):
+    v2 = band v0, v1
+    v3 = ineg v2
+    v4 = iadd v3, v1
+    return v4
+}
+; run: %transplant_41835_i8(-128, -128) == 0
+; run: %transplant_41835_i8(-128, -86) == 42
+; run: %transplant_41835_i8(-128, 0) == 0
+; run: %transplant_41835_i8(-86, -86) == 0
+; run: %transplant_41835_i8(-86, 9) == 1
+; run: %transplant_41835_i8(-1, -1) == 0
+; run: %transplant_41835_i8(-1, 0) == 0
+; run: %transplant_41835_i8(-1, 85) == 0
+; run: %transplant_41835_i8(0, -128) == -128
+; run: %transplant_41835_i8(0, -1) == -1
+; run: %transplant_41835_i8(0, 0) == 0
+; run: %transplant_41835_i8(0, 1) == 1
+; run: %transplant_41835_i8(0, 127) == 127
+; run: %transplant_41835_i8(1, 0) == 0
+; run: %transplant_41835_i8(1, 1) == 0
+; run: %transplant_41835_i8(1, 127) == 126
+; run: %transplant_41835_i8(2, 0) == 0
+; run: %transplant_41835_i8(2, 2) == 0
+; run: %transplant_41835_i8(7, 2) == 0
+; run: %transplant_41835_i8(7, 7) == 0
+; run: %transplant_41835_i8(8, 8) == 0
+; run: %transplant_41835_i8(8, 13) == 5
+; run: %transplant_41835_i8(9, 9) == 0
+; run: %transplant_41835_i8(9, 42) == 34
+; run: %transplant_41835_i8(13, 1) == 0
+; run: %transplant_41835_i8(13, 13) == 0
+; run: %transplant_41835_i8(42, -1) == -43
+; run: %transplant_41835_i8(42, 42) == 0
+; run: %transplant_41835_i8(85, 8) == 8
+; run: %transplant_41835_i8(85, 85) == 0
+; run: %transplant_41835_i8(127, 0) == 0
+; run: %transplant_41835_i8(127, 7) == 0
+; run: %transplant_41835_i8(127, 127) == 0
+
+function %transplant_41835_i64(i64, i64) -> i64 {
+block0(v0: i64, v1: i64):
+    v2 = band v0, v1
+    v3 = ineg v2
+    v4 = iadd v3, v1
+    return v4
+}
+; run: %transplant_41835_i64(-9223372036854775808, -9223372036854775808) == 0
+; run: %transplant_41835_i64(-9223372036854775808, -6148914691236517206) == 3074457345618258602
+; run: %transplant_41835_i64(-9223372036854775808, 0) == 0
+; run: %transplant_41835_i64(-6148914691236517206, -6148914691236517206) == 0
+; run: %transplant_41835_i64(-6148914691236517206, 65) == 65
+; run: %transplant_41835_i64(-1, -1) == 0
+; run: %transplant_41835_i64(-1, 0) == 0
+; run: %transplant_41835_i64(-1, 6148914691236517205) == 0
+; run: %transplant_41835_i64(0, -9223372036854775808) == -9223372036854775808
+; run: %transplant_41835_i64(0, -1) == -1
+; run: %transplant_41835_i64(0, 0) == 0
+; run: %transplant_41835_i64(0, 1) == 1
+; run: %transplant_41835_i64(0, 9223372036854775807) == 9223372036854775807
+; run: %transplant_41835_i64(1, 0) == 0
+; run: %transplant_41835_i64(1, 1) == 0
+; run: %transplant_41835_i64(1, 9223372036854775807) == 9223372036854775806
+; run: %transplant_41835_i64(2, 0) == 0
+; run: %transplant_41835_i64(2, 2) == 0
+; run: %transplant_41835_i64(13, 1) == 0
+; run: %transplant_41835_i64(13, 13) == 0
+; run: %transplant_41835_i64(42, -1) == -43
+; run: %transplant_41835_i64(42, 42) == 0
+; run: %transplant_41835_i64(63, 2) == 0
+; run: %transplant_41835_i64(63, 63) == 0
+; run: %transplant_41835_i64(64, 13) == 13
+; run: %transplant_41835_i64(64, 64) == 0
+; run: %transplant_41835_i64(65, 42) == 42
+; run: %transplant_41835_i64(65, 65) == 0
+; run: %transplant_41835_i64(6148914691236517205, 64) == 0
+; run: %transplant_41835_i64(6148914691236517205, 6148914691236517205) == 0
+; run: %transplant_41835_i64(9223372036854775807, 0) == 0
+; run: %transplant_41835_i64(9223372036854775807, 63) == 0
+; run: %transplant_41835_i64(9223372036854775807, 9223372036854775807) == 0
+
+function %transplant_41904_i8(i8, i8) -> i8 {
+block0(v0: i8, v1: i8):
+    v2 = band v0, v1
+    v3 = ineg v2
+    v4 = iadd v0, v3
+    return v4
+}
+; run: %transplant_41904_i8(-128, -128) == 0
+; run: %transplant_41904_i8(-128, -86) == 0
+; run: %transplant_41904_i8(-128, 0) == -128
+; run: %transplant_41904_i8(-86, -86) == 0
+; run: %transplant_41904_i8(-86, 9) == -94
+; run: %transplant_41904_i8(-1, -1) == 0
+; run: %transplant_41904_i8(-1, 0) == -1
+; run: %transplant_41904_i8(-1, 85) == -86
+; run: %transplant_41904_i8(0, -128) == 0
+; run: %transplant_41904_i8(0, -1) == 0
+; run: %transplant_41904_i8(0, 0) == 0
+; run: %transplant_41904_i8(0, 1) == 0
+; run: %transplant_41904_i8(0, 127) == 0
+; run: %transplant_41904_i8(1, 0) == 1
+; run: %transplant_41904_i8(1, 1) == 0
+; run: %transplant_41904_i8(1, 127) == 0
+; run: %transplant_41904_i8(2, 0) == 2
+; run: %transplant_41904_i8(2, 2) == 0
+; run: %transplant_41904_i8(7, 2) == 5
+; run: %transplant_41904_i8(7, 7) == 0
+; run: %transplant_41904_i8(8, 8) == 0
+; run: %transplant_41904_i8(8, 13) == 0
+; run: %transplant_41904_i8(9, 9) == 0
+; run: %transplant_41904_i8(9, 42) == 1
+; run: %transplant_41904_i8(13, 1) == 12
+; run: %transplant_41904_i8(13, 13) == 0
+; run: %transplant_41904_i8(42, -1) == 0
+; run: %transplant_41904_i8(42, 42) == 0
+; run: %transplant_41904_i8(85, 8) == 85
+; run: %transplant_41904_i8(85, 85) == 0
+; run: %transplant_41904_i8(127, 0) == 127
+; run: %transplant_41904_i8(127, 7) == 120
+; run: %transplant_41904_i8(127, 127) == 0
+
+function %transplant_41904_i64(i64, i64) -> i64 {
+block0(v0: i64, v1: i64):
+    v2 = band v0, v1
+    v3 = ineg v2
+    v4 = iadd v0, v3
+    return v4
+}
+; run: %transplant_41904_i64(-9223372036854775808, -9223372036854775808) == 0
+; run: %transplant_41904_i64(-9223372036854775808, -6148914691236517206) == 0
+; run: %transplant_41904_i64(-9223372036854775808, 0) == -9223372036854775808
+; run: %transplant_41904_i64(-6148914691236517206, -6148914691236517206) == 0
+; run: %transplant_41904_i64(-6148914691236517206, 65) == -6148914691236517206
+; run: %transplant_41904_i64(-1, -1) == 0
+; run: %transplant_41904_i64(-1, 0) == -1
+; run: %transplant_41904_i64(-1, 6148914691236517205) == -6148914691236517206
+; run: %transplant_41904_i64(0, -9223372036854775808) == 0
+; run: %transplant_41904_i64(0, -1) == 0
+; run: %transplant_41904_i64(0, 0) == 0
+; run: %transplant_41904_i64(0, 1) == 0
+; run: %transplant_41904_i64(0, 9223372036854775807) == 0
+; run: %transplant_41904_i64(1, 0) == 1
+; run: %transplant_41904_i64(1, 1) == 0
+; run: %transplant_41904_i64(1, 9223372036854775807) == 0
+; run: %transplant_41904_i64(2, 0) == 2
+; run: %transplant_41904_i64(2, 2) == 0
+; run: %transplant_41904_i64(13, 1) == 12
+; run: %transplant_41904_i64(13, 13) == 0
+; run: %transplant_41904_i64(42, -1) == 0
+; run: %transplant_41904_i64(42, 42) == 0
+; run: %transplant_41904_i64(63, 2) == 61
+; run: %transplant_41904_i64(63, 63) == 0
+; run: %transplant_41904_i64(64, 13) == 64
+; run: %transplant_41904_i64(64, 64) == 0
+; run: %transplant_41904_i64(65, 42) == 65
+; run: %transplant_41904_i64(65, 65) == 0
+; run: %transplant_41904_i64(6148914691236517205, 64) == 6148914691236517141
+; run: %transplant_41904_i64(6148914691236517205, 6148914691236517205) == 0
+; run: %transplant_41904_i64(9223372036854775807, 0) == 9223372036854775807
+; run: %transplant_41904_i64(9223372036854775807, 63) == 9223372036854775744
+; run: %transplant_41904_i64(9223372036854775807, 9223372036854775807) == 0
+
+function %transplant_41905_i8(i8, i8) -> i8 {
+block0(v0: i8, v1: i8):
+    v2 = band v1, v0
+    v3 = ineg v2
+    v4 = iadd v0, v3
+    return v4
+}
+; run: %transplant_41905_i8(-128, -128) == 0
+; run: %transplant_41905_i8(-128, -86) == 0
+; run: %transplant_41905_i8(-128, 0) == -128
+; run: %transplant_41905_i8(-86, -86) == 0
+; run: %transplant_41905_i8(-86, 9) == -94
+; run: %transplant_41905_i8(-1, -1) == 0
+; run: %transplant_41905_i8(-1, 0) == -1
+; run: %transplant_41905_i8(-1, 85) == -86
+; run: %transplant_41905_i8(0, -128) == 0
+; run: %transplant_41905_i8(0, -1) == 0
+; run: %transplant_41905_i8(0, 0) == 0
+; run: %transplant_41905_i8(0, 1) == 0
+; run: %transplant_41905_i8(0, 127) == 0
+; run: %transplant_41905_i8(1, 0) == 1
+; run: %transplant_41905_i8(1, 1) == 0
+; run: %transplant_41905_i8(1, 127) == 0
+; run: %transplant_41905_i8(2, 0) == 2
+; run: %transplant_41905_i8(2, 2) == 0
+; run: %transplant_41905_i8(7, 2) == 5
+; run: %transplant_41905_i8(7, 7) == 0
+; run: %transplant_41905_i8(8, 8) == 0
+; run: %transplant_41905_i8(8, 13) == 0
+; run: %transplant_41905_i8(9, 9) == 0
+; run: %transplant_41905_i8(9, 42) == 1
+; run: %transplant_41905_i8(13, 1) == 12
+; run: %transplant_41905_i8(13, 13) == 0
+; run: %transplant_41905_i8(42, -1) == 0
+; run: %transplant_41905_i8(42, 42) == 0
+; run: %transplant_41905_i8(85, 8) == 85
+; run: %transplant_41905_i8(85, 85) == 0
+; run: %transplant_41905_i8(127, 0) == 127
+; run: %transplant_41905_i8(127, 7) == 120
+; run: %transplant_41905_i8(127, 127) == 0
+
+function %transplant_41905_i64(i64, i64) -> i64 {
+block0(v0: i64, v1: i64):
+    v2 = band v1, v0
+    v3 = ineg v2
+    v4 = iadd v0, v3
+    return v4
+}
+; run: %transplant_41905_i64(-9223372036854775808, -9223372036854775808) == 0
+; run: %transplant_41905_i64(-9223372036854775808, -6148914691236517206) == 0
+; run: %transplant_41905_i64(-9223372036854775808, 0) == -9223372036854775808
+; run: %transplant_41905_i64(-6148914691236517206, -6148914691236517206) == 0
+; run: %transplant_41905_i64(-6148914691236517206, 65) == -6148914691236517206
+; run: %transplant_41905_i64(-1, -1) == 0
+; run: %transplant_41905_i64(-1, 0) == -1
+; run: %transplant_41905_i64(-1, 6148914691236517205) == -6148914691236517206
+; run: %transplant_41905_i64(0, -9223372036854775808) == 0
+; run: %transplant_41905_i64(0, -1) == 0
+; run: %transplant_41905_i64(0, 0) == 0
+; run: %transplant_41905_i64(0, 1) == 0
+; run: %transplant_41905_i64(0, 9223372036854775807) == 0
+; run: %transplant_41905_i64(1, 0) == 1
+; run: %transplant_41905_i64(1, 1) == 0
+; run: %transplant_41905_i64(1, 9223372036854775807) == 0
+; run: %transplant_41905_i64(2, 0) == 2
+; run: %transplant_41905_i64(2, 2) == 0
+; run: %transplant_41905_i64(13, 1) == 12
+; run: %transplant_41905_i64(13, 13) == 0
+; run: %transplant_41905_i64(42, -1) == 0
+; run: %transplant_41905_i64(42, 42) == 0
+; run: %transplant_41905_i64(63, 2) == 61
+; run: %transplant_41905_i64(63, 63) == 0
+; run: %transplant_41905_i64(64, 13) == 64
+; run: %transplant_41905_i64(64, 64) == 0
+; run: %transplant_41905_i64(65, 42) == 65
+; run: %transplant_41905_i64(65, 65) == 0
+; run: %transplant_41905_i64(6148914691236517205, 64) == 6148914691236517141
+; run: %transplant_41905_i64(6148914691236517205, 6148914691236517205) == 0
+; run: %transplant_41905_i64(9223372036854775807, 0) == 9223372036854775807
+; run: %transplant_41905_i64(9223372036854775807, 63) == 9223372036854775744
+; run: %transplant_41905_i64(9223372036854775807, 9223372036854775807) == 0
+
+function %transplant_41772_i8(i8, i8) -> i8 {
+block0(v0: i8, v1: i8):
+    v2 = bnot v0
+    v3 = band v2, v1
+    v4 = bnot v1
+    v5 = band v4, v0
+    v6 = iadd v3, v5
+    return v6
+}
+; run: %transplant_41772_i8(-128, -128) == 0
+; run: %transplant_41772_i8(-128, -86) == 42
+; run: %transplant_41772_i8(-128, 0) == -128
+; run: %transplant_41772_i8(-86, -86) == 0
+; run: %transplant_41772_i8(-86, 9) == -93
+; run: %transplant_41772_i8(-1, -1) == 0
+; run: %transplant_41772_i8(-1, 0) == -1
+; run: %transplant_41772_i8(-1, 85) == -86
+; run: %transplant_41772_i8(0, -128) == -128
+; run: %transplant_41772_i8(0, -1) == -1
+; run: %transplant_41772_i8(0, 0) == 0
+; run: %transplant_41772_i8(0, 1) == 1
+; run: %transplant_41772_i8(0, 127) == 127
+; run: %transplant_41772_i8(1, 0) == 1
+; run: %transplant_41772_i8(1, 1) == 0
+; run: %transplant_41772_i8(1, 127) == 126
+; run: %transplant_41772_i8(2, 0) == 2
+; run: %transplant_41772_i8(2, 2) == 0
+; run: %transplant_41772_i8(7, 2) == 5
+; run: %transplant_41772_i8(7, 7) == 0
+; run: %transplant_41772_i8(8, 8) == 0
+; run: %transplant_41772_i8(8, 13) == 5
+; run: %transplant_41772_i8(9, 9) == 0
+; run: %transplant_41772_i8(9, 42) == 35
+; run: %transplant_41772_i8(13, 1) == 12
+; run: %transplant_41772_i8(13, 13) == 0
+; run: %transplant_41772_i8(42, -1) == -43
+; run: %transplant_41772_i8(42, 42) == 0
+; run: %transplant_41772_i8(85, 8) == 93
+; run: %transplant_41772_i8(85, 85) == 0
+; run: %transplant_41772_i8(127, 0) == 127
+; run: %transplant_41772_i8(127, 7) == 120
+; run: %transplant_41772_i8(127, 127) == 0
+
+function %transplant_41772_i64(i64, i64) -> i64 {
+block0(v0: i64, v1: i64):
+    v2 = bnot v0
+    v3 = band v2, v1
+    v4 = bnot v1
+    v5 = band v4, v0
+    v6 = iadd v3, v5
+    return v6
+}
+; run: %transplant_41772_i64(-9223372036854775808, -9223372036854775808) == 0
+; run: %transplant_41772_i64(-9223372036854775808, -6148914691236517206) == 3074457345618258602
+; run: %transplant_41772_i64(-9223372036854775808, 0) == -9223372036854775808
+; run: %transplant_41772_i64(-6148914691236517206, -6148914691236517206) == 0
+; run: %transplant_41772_i64(-6148914691236517206, 65) == -6148914691236517141
+; run: %transplant_41772_i64(-1, -1) == 0
+; run: %transplant_41772_i64(-1, 0) == -1
+; run: %transplant_41772_i64(-1, 6148914691236517205) == -6148914691236517206
+; run: %transplant_41772_i64(0, -9223372036854775808) == -9223372036854775808
+; run: %transplant_41772_i64(0, -1) == -1
+; run: %transplant_41772_i64(0, 0) == 0
+; run: %transplant_41772_i64(0, 1) == 1
+; run: %transplant_41772_i64(0, 9223372036854775807) == 9223372036854775807
+; run: %transplant_41772_i64(1, 0) == 1
+; run: %transplant_41772_i64(1, 1) == 0
+; run: %transplant_41772_i64(1, 9223372036854775807) == 9223372036854775806
+; run: %transplant_41772_i64(2, 0) == 2
+; run: %transplant_41772_i64(2, 2) == 0
+; run: %transplant_41772_i64(13, 1) == 12
+; run: %transplant_41772_i64(13, 13) == 0
+; run: %transplant_41772_i64(42, -1) == -43
+; run: %transplant_41772_i64(42, 42) == 0
+; run: %transplant_41772_i64(63, 2) == 61
+; run: %transplant_41772_i64(63, 63) == 0
+; run: %transplant_41772_i64(64, 13) == 77
+; run: %transplant_41772_i64(64, 64) == 0
+; run: %transplant_41772_i64(65, 42) == 107
+; run: %transplant_41772_i64(65, 65) == 0
+; run: %transplant_41772_i64(6148914691236517205, 64) == 6148914691236517141
+; run: %transplant_41772_i64(6148914691236517205, 6148914691236517205) == 0
+; run: %transplant_41772_i64(9223372036854775807, 0) == 9223372036854775807
+; run: %transplant_41772_i64(9223372036854775807, 63) == 9223372036854775744
+; run: %transplant_41772_i64(9223372036854775807, 9223372036854775807) == 0
+
+function %transplant_41773_i8(i8, i8) -> i8 {
+block0(v0: i8, v1: i8):
+    v2 = bnot v0
+    v3 = band v2, v1
+    v4 = bnot v1
+    v5 = band v0, v4
+    v6 = iadd v3, v5
+    return v6
+}
+; run: %transplant_41773_i8(-128, -128) == 0
+; run: %transplant_41773_i8(-128, -86) == 42
+; run: %transplant_41773_i8(-128, 0) == -128
+; run: %transplant_41773_i8(-86, -86) == 0
+; run: %transplant_41773_i8(-86, 9) == -93
+; run: %transplant_41773_i8(-1, -1) == 0
+; run: %transplant_41773_i8(-1, 0) == -1
+; run: %transplant_41773_i8(-1, 85) == -86
+; run: %transplant_41773_i8(0, -128) == -128
+; run: %transplant_41773_i8(0, -1) == -1
+; run: %transplant_41773_i8(0, 0) == 0
+; run: %transplant_41773_i8(0, 1) == 1
+; run: %transplant_41773_i8(0, 127) == 127
+; run: %transplant_41773_i8(1, 0) == 1
+; run: %transplant_41773_i8(1, 1) == 0
+; run: %transplant_41773_i8(1, 127) == 126
+; run: %transplant_41773_i8(2, 0) == 2
+; run: %transplant_41773_i8(2, 2) == 0
+; run: %transplant_41773_i8(7, 2) == 5
+; run: %transplant_41773_i8(7, 7) == 0
+; run: %transplant_41773_i8(8, 8) == 0
+; run: %transplant_41773_i8(8, 13) == 5
+; run: %transplant_41773_i8(9, 9) == 0
+; run: %transplant_41773_i8(9, 42) == 35
+; run: %transplant_41773_i8(13, 1) == 12
+; run: %transplant_41773_i8(13, 13) == 0
+; run: %transplant_41773_i8(42, -1) == -43
+; run: %transplant_41773_i8(42, 42) == 0
+; run: %transplant_41773_i8(85, 8) == 93
+; run: %transplant_41773_i8(85, 85) == 0
+; run: %transplant_41773_i8(127, 0) == 127
+; run: %transplant_41773_i8(127, 7) == 120
+; run: %transplant_41773_i8(127, 127) == 0
+
+function %transplant_41773_i64(i64, i64) -> i64 {
+block0(v0: i64, v1: i64):
+    v2 = bnot v0
+    v3 = band v2, v1
+    v4 = bnot v1
+    v5 = band v0, v4
+    v6 = iadd v3, v5
+    return v6
+}
+; run: %transplant_41773_i64(-9223372036854775808, -9223372036854775808) == 0
+; run: %transplant_41773_i64(-9223372036854775808, -6148914691236517206) == 3074457345618258602
+; run: %transplant_41773_i64(-9223372036854775808, 0) == -9223372036854775808
+; run: %transplant_41773_i64(-6148914691236517206, -6148914691236517206) == 0
+; run: %transplant_41773_i64(-6148914691236517206, 65) == -6148914691236517141
+; run: %transplant_41773_i64(-1, -1) == 0
+; run: %transplant_41773_i64(-1, 0) == -1
+; run: %transplant_41773_i64(-1, 6148914691236517205) == -6148914691236517206
+; run: %transplant_41773_i64(0, -9223372036854775808) == -9223372036854775808
+; run: %transplant_41773_i64(0, -1) == -1
+; run: %transplant_41773_i64(0, 0) == 0
+; run: %transplant_41773_i64(0, 1) == 1
+; run: %transplant_41773_i64(0, 9223372036854775807) == 9223372036854775807
+; run: %transplant_41773_i64(1, 0) == 1
+; run: %transplant_41773_i64(1, 1) == 0
+; run: %transplant_41773_i64(1, 9223372036854775807) == 9223372036854775806
+; run: %transplant_41773_i64(2, 0) == 2
+; run: %transplant_41773_i64(2, 2) == 0
+; run: %transplant_41773_i64(13, 1) == 12
+; run: %transplant_41773_i64(13, 13) == 0
+; run: %transplant_41773_i64(42, -1) == -43
+; run: %transplant_41773_i64(42, 42) == 0
+; run: %transplant_41773_i64(63, 2) == 61
+; run: %transplant_41773_i64(63, 63) == 0
+; run: %transplant_41773_i64(64, 13) == 77
+; run: %transplant_41773_i64(64, 64) == 0
+; run: %transplant_41773_i64(65, 42) == 107
+; run: %transplant_41773_i64(65, 65) == 0
+; run: %transplant_41773_i64(6148914691236517205, 64) == 6148914691236517141
+; run: %transplant_41773_i64(6148914691236517205, 6148914691236517205) == 0
+; run: %transplant_41773_i64(9223372036854775807, 0) == 9223372036854775807
+; run: %transplant_41773_i64(9223372036854775807, 63) == 9223372036854775744
+; run: %transplant_41773_i64(9223372036854775807, 9223372036854775807) == 0
+
+function %transplant_41782_i8(i8, i8) -> i8 {
+block0(v0: i8, v1: i8):
+    v2 = bnot v1
+    v3 = band v0, v2
+    v4 = bnot v0
+    v5 = band v4, v1
+    v6 = iadd v3, v5
+    return v6
+}
+; run: %transplant_41782_i8(-128, -128) == 0
+; run: %transplant_41782_i8(-128, -86) == 42
+; run: %transplant_41782_i8(-128, 0) == -128
+; run: %transplant_41782_i8(-86, -86) == 0
+; run: %transplant_41782_i8(-86, 9) == -93
+; run: %transplant_41782_i8(-1, -1) == 0
+; run: %transplant_41782_i8(-1, 0) == -1
+; run: %transplant_41782_i8(-1, 85) == -86
+; run: %transplant_41782_i8(0, -128) == -128
+; run: %transplant_41782_i8(0, -1) == -1
+; run: %transplant_41782_i8(0, 0) == 0
+; run: %transplant_41782_i8(0, 1) == 1
+; run: %transplant_41782_i8(0, 127) == 127
+; run: %transplant_41782_i8(1, 0) == 1
+; run: %transplant_41782_i8(1, 1) == 0
+; run: %transplant_41782_i8(1, 127) == 126
+; run: %transplant_41782_i8(2, 0) == 2
+; run: %transplant_41782_i8(2, 2) == 0
+; run: %transplant_41782_i8(7, 2) == 5
+; run: %transplant_41782_i8(7, 7) == 0
+; run: %transplant_41782_i8(8, 8) == 0
+; run: %transplant_41782_i8(8, 13) == 5
+; run: %transplant_41782_i8(9, 9) == 0
+; run: %transplant_41782_i8(9, 42) == 35
+; run: %transplant_41782_i8(13, 1) == 12
+; run: %transplant_41782_i8(13, 13) == 0
+; run: %transplant_41782_i8(42, -1) == -43
+; run: %transplant_41782_i8(42, 42) == 0
+; run: %transplant_41782_i8(85, 8) == 93
+; run: %transplant_41782_i8(85, 85) == 0
+; run: %transplant_41782_i8(127, 0) == 127
+; run: %transplant_41782_i8(127, 7) == 120
+; run: %transplant_41782_i8(127, 127) == 0
+
+function %transplant_41782_i64(i64, i64) -> i64 {
+block0(v0: i64, v1: i64):
+    v2 = bnot v1
+    v3 = band v0, v2
+    v4 = bnot v0
+    v5 = band v4, v1
+    v6 = iadd v3, v5
+    return v6
+}
+; run: %transplant_41782_i64(-9223372036854775808, -9223372036854775808) == 0
+; run: %transplant_41782_i64(-9223372036854775808, -6148914691236517206) == 3074457345618258602
+; run: %transplant_41782_i64(-9223372036854775808, 0) == -9223372036854775808
+; run: %transplant_41782_i64(-6148914691236517206, -6148914691236517206) == 0
+; run: %transplant_41782_i64(-6148914691236517206, 65) == -6148914691236517141
+; run: %transplant_41782_i64(-1, -1) == 0
+; run: %transplant_41782_i64(-1, 0) == -1
+; run: %transplant_41782_i64(-1, 6148914691236517205) == -6148914691236517206
+; run: %transplant_41782_i64(0, -9223372036854775808) == -9223372036854775808
+; run: %transplant_41782_i64(0, -1) == -1
+; run: %transplant_41782_i64(0, 0) == 0
+; run: %transplant_41782_i64(0, 1) == 1
+; run: %transplant_41782_i64(0, 9223372036854775807) == 9223372036854775807
+; run: %transplant_41782_i64(1, 0) == 1
+; run: %transplant_41782_i64(1, 1) == 0
+; run: %transplant_41782_i64(1, 9223372036854775807) == 9223372036854775806
+; run: %transplant_41782_i64(2, 0) == 2
+; run: %transplant_41782_i64(2, 2) == 0
+; run: %transplant_41782_i64(13, 1) == 12
+; run: %transplant_41782_i64(13, 13) == 0
+; run: %transplant_41782_i64(42, -1) == -43
+; run: %transplant_41782_i64(42, 42) == 0
+; run: %transplant_41782_i64(63, 2) == 61
+; run: %transplant_41782_i64(63, 63) == 0
+; run: %transplant_41782_i64(64, 13) == 77
+; run: %transplant_41782_i64(64, 64) == 0
+; run: %transplant_41782_i64(65, 42) == 107
+; run: %transplant_41782_i64(65, 65) == 0
+; run: %transplant_41782_i64(6148914691236517205, 64) == 6148914691236517141
+; run: %transplant_41782_i64(6148914691236517205, 6148914691236517205) == 0
+; run: %transplant_41782_i64(9223372036854775807, 0) == 9223372036854775807
+; run: %transplant_41782_i64(9223372036854775807, 63) == 9223372036854775744
+; run: %transplant_41782_i64(9223372036854775807, 9223372036854775807) == 0
+
+function %transplant_41783_i8(i8, i8) -> i8 {
+block0(v0: i8, v1: i8):
+    v2 = bnot v1
+    v3 = band v0, v2
+    v4 = bnot v0
+    v5 = band v1, v4
+    v6 = iadd v3, v5
+    return v6
+}
+; run: %transplant_41783_i8(-128, -128) == 0
+; run: %transplant_41783_i8(-128, -86) == 42
+; run: %transplant_41783_i8(-128, 0) == -128
+; run: %transplant_41783_i8(-86, -86) == 0
+; run: %transplant_41783_i8(-86, 9) == -93
+; run: %transplant_41783_i8(-1, -1) == 0
+; run: %transplant_41783_i8(-1, 0) == -1
+; run: %transplant_41783_i8(-1, 85) == -86
+; run: %transplant_41783_i8(0, -128) == -128
+; run: %transplant_41783_i8(0, -1) == -1
+; run: %transplant_41783_i8(0, 0) == 0
+; run: %transplant_41783_i8(0, 1) == 1
+; run: %transplant_41783_i8(0, 127) == 127
+; run: %transplant_41783_i8(1, 0) == 1
+; run: %transplant_41783_i8(1, 1) == 0
+; run: %transplant_41783_i8(1, 127) == 126
+; run: %transplant_41783_i8(2, 0) == 2
+; run: %transplant_41783_i8(2, 2) == 0
+; run: %transplant_41783_i8(7, 2) == 5
+; run: %transplant_41783_i8(7, 7) == 0
+; run: %transplant_41783_i8(8, 8) == 0
+; run: %transplant_41783_i8(8, 13) == 5
+; run: %transplant_41783_i8(9, 9) == 0
+; run: %transplant_41783_i8(9, 42) == 35
+; run: %transplant_41783_i8(13, 1) == 12
+; run: %transplant_41783_i8(13, 13) == 0
+; run: %transplant_41783_i8(42, -1) == -43
+; run: %transplant_41783_i8(42, 42) == 0
+; run: %transplant_41783_i8(85, 8) == 93
+; run: %transplant_41783_i8(85, 85) == 0
+; run: %transplant_41783_i8(127, 0) == 127
+; run: %transplant_41783_i8(127, 7) == 120
+; run: %transplant_41783_i8(127, 127) == 0
+
+function %transplant_41783_i64(i64, i64) -> i64 {
+block0(v0: i64, v1: i64):
+    v2 = bnot v1
+    v3 = band v0, v2
+    v4 = bnot v0
+    v5 = band v1, v4
+    v6 = iadd v3, v5
+    return v6
+}
+; run: %transplant_41783_i64(-9223372036854775808, -9223372036854775808) == 0
+; run: %transplant_41783_i64(-9223372036854775808, -6148914691236517206) == 3074457345618258602
+; run: %transplant_41783_i64(-9223372036854775808, 0) == -9223372036854775808
+; run: %transplant_41783_i64(-6148914691236517206, -6148914691236517206) == 0
+; run: %transplant_41783_i64(-6148914691236517206, 65) == -6148914691236517141
+; run: %transplant_41783_i64(-1, -1) == 0
+; run: %transplant_41783_i64(-1, 0) == -1
+; run: %transplant_41783_i64(-1, 6148914691236517205) == -6148914691236517206
+; run: %transplant_41783_i64(0, -9223372036854775808) == -9223372036854775808
+; run: %transplant_41783_i64(0, -1) == -1
+; run: %transplant_41783_i64(0, 0) == 0
+; run: %transplant_41783_i64(0, 1) == 1
+; run: %transplant_41783_i64(0, 9223372036854775807) == 9223372036854775807
+; run: %transplant_41783_i64(1, 0) == 1
+; run: %transplant_41783_i64(1, 1) == 0
+; run: %transplant_41783_i64(1, 9223372036854775807) == 9223372036854775806
+; run: %transplant_41783_i64(2, 0) == 2
+; run: %transplant_41783_i64(2, 2) == 0
+; run: %transplant_41783_i64(13, 1) == 12
+; run: %transplant_41783_i64(13, 13) == 0
+; run: %transplant_41783_i64(42, -1) == -43
+; run: %transplant_41783_i64(42, 42) == 0
+; run: %transplant_41783_i64(63, 2) == 61
+; run: %transplant_41783_i64(63, 63) == 0
+; run: %transplant_41783_i64(64, 13) == 77
+; run: %transplant_41783_i64(64, 64) == 0
+; run: %transplant_41783_i64(65, 42) == 107
+; run: %transplant_41783_i64(65, 65) == 0
+; run: %transplant_41783_i64(6148914691236517205, 64) == 6148914691236517141
+; run: %transplant_41783_i64(6148914691236517205, 6148914691236517205) == 0
+; run: %transplant_41783_i64(9223372036854775807, 0) == 9223372036854775807
+; run: %transplant_41783_i64(9223372036854775807, 63) == 9223372036854775744
+; run: %transplant_41783_i64(9223372036854775807, 9223372036854775807) == 0
+
+function %transplant_44291_i8(i8, i8) -> i8 {
+block0(v0: i8, v1: i8):
+    v2 = bnot v0
+    v3 = bnot v1
+    v4 = smax v2, v3
+    return v4
+}
+; run: %transplant_44291_i8(-128, -128) == 127
+; run: %transplant_44291_i8(-128, -86) == 127
+; run: %transplant_44291_i8(-128, 0) == 127
+; run: %transplant_44291_i8(-86, -86) == 85
+; run: %transplant_44291_i8(-86, 9) == 85
+; run: %transplant_44291_i8(-1, -1) == 0
+; run: %transplant_44291_i8(-1, 0) == 0
+; run: %transplant_44291_i8(-1, 85) == 0
+; run: %transplant_44291_i8(0, -128) == 127
+; run: %transplant_44291_i8(0, -1) == 0
+; run: %transplant_44291_i8(0, 0) == -1
+; run: %transplant_44291_i8(0, 1) == -1
+; run: %transplant_44291_i8(0, 127) == -1
+; run: %transplant_44291_i8(1, 0) == -1
+; run: %transplant_44291_i8(1, 1) == -2
+; run: %transplant_44291_i8(1, 127) == -2
+; run: %transplant_44291_i8(2, 0) == -1
+; run: %transplant_44291_i8(2, 2) == -3
+; run: %transplant_44291_i8(7, 2) == -3
+; run: %transplant_44291_i8(7, 7) == -8
+; run: %transplant_44291_i8(8, 8) == -9
+; run: %transplant_44291_i8(8, 13) == -9
+; run: %transplant_44291_i8(9, 9) == -10
+; run: %transplant_44291_i8(9, 42) == -10
+; run: %transplant_44291_i8(13, 1) == -2
+; run: %transplant_44291_i8(13, 13) == -14
+; run: %transplant_44291_i8(42, -1) == 0
+; run: %transplant_44291_i8(42, 42) == -43
+; run: %transplant_44291_i8(85, 8) == -9
+; run: %transplant_44291_i8(85, 85) == -86
+; run: %transplant_44291_i8(127, 0) == -1
+; run: %transplant_44291_i8(127, 7) == -8
+; run: %transplant_44291_i8(127, 127) == -128
+
+function %transplant_44291_i64(i64, i64) -> i64 {
+block0(v0: i64, v1: i64):
+    v2 = bnot v0
+    v3 = bnot v1
+    v4 = smax v2, v3
+    return v4
+}
+; run: %transplant_44291_i64(-9223372036854775808, -9223372036854775808) == 9223372036854775807
+; run: %transplant_44291_i64(-9223372036854775808, -6148914691236517206) == 9223372036854775807
+; run: %transplant_44291_i64(-9223372036854775808, 0) == 9223372036854775807
+; run: %transplant_44291_i64(-6148914691236517206, -6148914691236517206) == 6148914691236517205
+; run: %transplant_44291_i64(-6148914691236517206, 65) == 6148914691236517205
+; run: %transplant_44291_i64(-1, -1) == 0
+; run: %transplant_44291_i64(-1, 0) == 0
+; run: %transplant_44291_i64(-1, 6148914691236517205) == 0
+; run: %transplant_44291_i64(0, -9223372036854775808) == 9223372036854775807
+; run: %transplant_44291_i64(0, -1) == 0
+; run: %transplant_44291_i64(0, 0) == -1
+; run: %transplant_44291_i64(0, 1) == -1
+; run: %transplant_44291_i64(0, 9223372036854775807) == -1
+; run: %transplant_44291_i64(1, 0) == -1
+; run: %transplant_44291_i64(1, 1) == -2
+; run: %transplant_44291_i64(1, 9223372036854775807) == -2
+; run: %transplant_44291_i64(2, 0) == -1
+; run: %transplant_44291_i64(2, 2) == -3
+; run: %transplant_44291_i64(13, 1) == -2
+; run: %transplant_44291_i64(13, 13) == -14
+; run: %transplant_44291_i64(42, -1) == 0
+; run: %transplant_44291_i64(42, 42) == -43
+; run: %transplant_44291_i64(63, 2) == -3
+; run: %transplant_44291_i64(63, 63) == -64
+; run: %transplant_44291_i64(64, 13) == -14
+; run: %transplant_44291_i64(64, 64) == -65
+; run: %transplant_44291_i64(65, 42) == -43
+; run: %transplant_44291_i64(65, 65) == -66
+; run: %transplant_44291_i64(6148914691236517205, 64) == -65
+; run: %transplant_44291_i64(6148914691236517205, 6148914691236517205) == -6148914691236517206
+; run: %transplant_44291_i64(9223372036854775807, 0) == -1
+; run: %transplant_44291_i64(9223372036854775807, 63) == -64
+; run: %transplant_44291_i64(9223372036854775807, 9223372036854775807) == -9223372036854775808
+
+function %transplant_45214_i8(i8, i8) -> i8 {
+block0(v0: i8, v1: i8):
+    v2 = bnot v0
+    v3 = bnot v1
+    v4 = umax v2, v3
+    return v4
+}
+; run: %transplant_45214_i8(-128, -128) == 127
+; run: %transplant_45214_i8(-128, -86) == 127
+; run: %transplant_45214_i8(-128, 0) == -1
+; run: %transplant_45214_i8(-86, -86) == 85
+; run: %transplant_45214_i8(-86, 9) == -10
+; run: %transplant_45214_i8(-1, -1) == 0
+; run: %transplant_45214_i8(-1, 0) == -1
+; run: %transplant_45214_i8(-1, 85) == -86
+; run: %transplant_45214_i8(0, -128) == -1
+; run: %transplant_45214_i8(0, -1) == -1
+; run: %transplant_45214_i8(0, 0) == -1
+; run: %transplant_45214_i8(0, 1) == -1
+; run: %transplant_45214_i8(0, 127) == -1
+; run: %transplant_45214_i8(1, 0) == -1
+; run: %transplant_45214_i8(1, 1) == -2
+; run: %transplant_45214_i8(1, 127) == -2
+; run: %transplant_45214_i8(2, 0) == -1
+; run: %transplant_45214_i8(2, 2) == -3
+; run: %transplant_45214_i8(7, 2) == -3
+; run: %transplant_45214_i8(7, 7) == -8
+; run: %transplant_45214_i8(8, 8) == -9
+; run: %transplant_45214_i8(8, 13) == -9
+; run: %transplant_45214_i8(9, 9) == -10
+; run: %transplant_45214_i8(9, 42) == -10
+; run: %transplant_45214_i8(13, 1) == -2
+; run: %transplant_45214_i8(13, 13) == -14
+; run: %transplant_45214_i8(42, -1) == -43
+; run: %transplant_45214_i8(42, 42) == -43
+; run: %transplant_45214_i8(85, 8) == -9
+; run: %transplant_45214_i8(85, 85) == -86
+; run: %transplant_45214_i8(127, 0) == -1
+; run: %transplant_45214_i8(127, 7) == -8
+; run: %transplant_45214_i8(127, 127) == -128
+
+function %transplant_45214_i64(i64, i64) -> i64 {
+block0(v0: i64, v1: i64):
+    v2 = bnot v0
+    v3 = bnot v1
+    v4 = umax v2, v3
+    return v4
+}
+; run: %transplant_45214_i64(-9223372036854775808, -9223372036854775808) == 9223372036854775807
+; run: %transplant_45214_i64(-9223372036854775808, -6148914691236517206) == 9223372036854775807
+; run: %transplant_45214_i64(-9223372036854775808, 0) == -1
+; run: %transplant_45214_i64(-6148914691236517206, -6148914691236517206) == 6148914691236517205
+; run: %transplant_45214_i64(-6148914691236517206, 65) == -66
+; run: %transplant_45214_i64(-1, -1) == 0
+; run: %transplant_45214_i64(-1, 0) == -1
+; run: %transplant_45214_i64(-1, 6148914691236517205) == -6148914691236517206
+; run: %transplant_45214_i64(0, -9223372036854775808) == -1
+; run: %transplant_45214_i64(0, -1) == -1
+; run: %transplant_45214_i64(0, 0) == -1
+; run: %transplant_45214_i64(0, 1) == -1
+; run: %transplant_45214_i64(0, 9223372036854775807) == -1
+; run: %transplant_45214_i64(1, 0) == -1
+; run: %transplant_45214_i64(1, 1) == -2
+; run: %transplant_45214_i64(1, 9223372036854775807) == -2
+; run: %transplant_45214_i64(2, 0) == -1
+; run: %transplant_45214_i64(2, 2) == -3
+; run: %transplant_45214_i64(13, 1) == -2
+; run: %transplant_45214_i64(13, 13) == -14
+; run: %transplant_45214_i64(42, -1) == -43
+; run: %transplant_45214_i64(42, 42) == -43
+; run: %transplant_45214_i64(63, 2) == -3
+; run: %transplant_45214_i64(63, 63) == -64
+; run: %transplant_45214_i64(64, 13) == -14
+; run: %transplant_45214_i64(64, 64) == -65
+; run: %transplant_45214_i64(65, 42) == -43
+; run: %transplant_45214_i64(65, 65) == -66
+; run: %transplant_45214_i64(6148914691236517205, 64) == -65
+; run: %transplant_45214_i64(6148914691236517205, 6148914691236517205) == -6148914691236517206
+; run: %transplant_45214_i64(9223372036854775807, 0) == -1
+; run: %transplant_45214_i64(9223372036854775807, 63) == -64
+; run: %transplant_45214_i64(9223372036854775807, 9223372036854775807) == -9223372036854775808
+
+function %transplant_44346_i8(i8, i8) -> i8 {
+block0(v0: i8, v1: i8):
+    v2 = bnot v0
+    v3 = bnot v1
+    v4 = smin v2, v3
+    return v4
+}
+; run: %transplant_44346_i8(-128, -128) == 127
+; run: %transplant_44346_i8(-128, -86) == 85
+; run: %transplant_44346_i8(-128, 0) == -1
+; run: %transplant_44346_i8(-86, -86) == 85
+; run: %transplant_44346_i8(-86, 9) == -10
+; run: %transplant_44346_i8(-1, -1) == 0
+; run: %transplant_44346_i8(-1, 0) == -1
+; run: %transplant_44346_i8(-1, 85) == -86
+; run: %transplant_44346_i8(0, -128) == -1
+; run: %transplant_44346_i8(0, -1) == -1
+; run: %transplant_44346_i8(0, 0) == -1
+; run: %transplant_44346_i8(0, 1) == -2
+; run: %transplant_44346_i8(0, 127) == -128
+; run: %transplant_44346_i8(1, 0) == -2
+; run: %transplant_44346_i8(1, 1) == -2
+; run: %transplant_44346_i8(1, 127) == -128
+; run: %transplant_44346_i8(2, 0) == -3
+; run: %transplant_44346_i8(2, 2) == -3
+; run: %transplant_44346_i8(7, 2) == -8
+; run: %transplant_44346_i8(7, 7) == -8
+; run: %transplant_44346_i8(8, 8) == -9
+; run: %transplant_44346_i8(8, 13) == -14
+; run: %transplant_44346_i8(9, 9) == -10
+; run: %transplant_44346_i8(9, 42) == -43
+; run: %transplant_44346_i8(13, 1) == -14
+; run: %transplant_44346_i8(13, 13) == -14
+; run: %transplant_44346_i8(42, -1) == -43
+; run: %transplant_44346_i8(42, 42) == -43
+; run: %transplant_44346_i8(85, 8) == -86
+; run: %transplant_44346_i8(85, 85) == -86
+; run: %transplant_44346_i8(127, 0) == -128
+; run: %transplant_44346_i8(127, 7) == -128
+; run: %transplant_44346_i8(127, 127) == -128
+
+function %transplant_44346_i64(i64, i64) -> i64 {
+block0(v0: i64, v1: i64):
+    v2 = bnot v0
+    v3 = bnot v1
+    v4 = smin v2, v3
+    return v4
+}
+; run: %transplant_44346_i64(-9223372036854775808, -9223372036854775808) == 9223372036854775807
+; run: %transplant_44346_i64(-9223372036854775808, -6148914691236517206) == 6148914691236517205
+; run: %transplant_44346_i64(-9223372036854775808, 0) == -1
+; run: %transplant_44346_i64(-6148914691236517206, -6148914691236517206) == 6148914691236517205
+; run: %transplant_44346_i64(-6148914691236517206, 65) == -66
+; run: %transplant_44346_i64(-1, -1) == 0
+; run: %transplant_44346_i64(-1, 0) == -1
+; run: %transplant_44346_i64(-1, 6148914691236517205) == -6148914691236517206
+; run: %transplant_44346_i64(0, -9223372036854775808) == -1
+; run: %transplant_44346_i64(0, -1) == -1
+; run: %transplant_44346_i64(0, 0) == -1
+; run: %transplant_44346_i64(0, 1) == -2
+; run: %transplant_44346_i64(0, 9223372036854775807) == -9223372036854775808
+; run: %transplant_44346_i64(1, 0) == -2
+; run: %transplant_44346_i64(1, 1) == -2
+; run: %transplant_44346_i64(1, 9223372036854775807) == -9223372036854775808
+; run: %transplant_44346_i64(2, 0) == -3
+; run: %transplant_44346_i64(2, 2) == -3
+; run: %transplant_44346_i64(13, 1) == -14
+; run: %transplant_44346_i64(13, 13) == -14
+; run: %transplant_44346_i64(42, -1) == -43
+; run: %transplant_44346_i64(42, 42) == -43
+; run: %transplant_44346_i64(63, 2) == -64
+; run: %transplant_44346_i64(63, 63) == -64
+; run: %transplant_44346_i64(64, 13) == -65
+; run: %transplant_44346_i64(64, 64) == -65
+; run: %transplant_44346_i64(65, 42) == -66
+; run: %transplant_44346_i64(65, 65) == -66
+; run: %transplant_44346_i64(6148914691236517205, 64) == -6148914691236517206
+; run: %transplant_44346_i64(6148914691236517205, 6148914691236517205) == -6148914691236517206
+; run: %transplant_44346_i64(9223372036854775807, 0) == -9223372036854775808
+; run: %transplant_44346_i64(9223372036854775807, 63) == -9223372036854775808
+; run: %transplant_44346_i64(9223372036854775807, 9223372036854775807) == -9223372036854775808
+
+function %transplant_45269_i8(i8, i8) -> i8 {
+block0(v0: i8, v1: i8):
+    v2 = bnot v0
+    v3 = bnot v1
+    v4 = umin v2, v3
+    return v4
+}
+; run: %transplant_45269_i8(-128, -128) == 127
+; run: %transplant_45269_i8(-128, -86) == 85
+; run: %transplant_45269_i8(-128, 0) == 127
+; run: %transplant_45269_i8(-86, -86) == 85
+; run: %transplant_45269_i8(-86, 9) == 85
+; run: %transplant_45269_i8(-1, -1) == 0
+; run: %transplant_45269_i8(-1, 0) == 0
+; run: %transplant_45269_i8(-1, 85) == 0
+; run: %transplant_45269_i8(0, -128) == 127
+; run: %transplant_45269_i8(0, -1) == 0
+; run: %transplant_45269_i8(0, 0) == -1
+; run: %transplant_45269_i8(0, 1) == -2
+; run: %transplant_45269_i8(0, 127) == -128
+; run: %transplant_45269_i8(1, 0) == -2
+; run: %transplant_45269_i8(1, 1) == -2
+; run: %transplant_45269_i8(1, 127) == -128
+; run: %transplant_45269_i8(2, 0) == -3
+; run: %transplant_45269_i8(2, 2) == -3
+; run: %transplant_45269_i8(7, 2) == -8
+; run: %transplant_45269_i8(7, 7) == -8
+; run: %transplant_45269_i8(8, 8) == -9
+; run: %transplant_45269_i8(8, 13) == -14
+; run: %transplant_45269_i8(9, 9) == -10
+; run: %transplant_45269_i8(9, 42) == -43
+; run: %transplant_45269_i8(13, 1) == -14
+; run: %transplant_45269_i8(13, 13) == -14
+; run: %transplant_45269_i8(42, -1) == 0
+; run: %transplant_45269_i8(42, 42) == -43
+; run: %transplant_45269_i8(85, 8) == -86
+; run: %transplant_45269_i8(85, 85) == -86
+; run: %transplant_45269_i8(127, 0) == -128
+; run: %transplant_45269_i8(127, 7) == -128
+; run: %transplant_45269_i8(127, 127) == -128
+
+function %transplant_45269_i64(i64, i64) -> i64 {
+block0(v0: i64, v1: i64):
+    v2 = bnot v0
+    v3 = bnot v1
+    v4 = umin v2, v3
+    return v4
+}
+; run: %transplant_45269_i64(-9223372036854775808, -9223372036854775808) == 9223372036854775807
+; run: %transplant_45269_i64(-9223372036854775808, -6148914691236517206) == 6148914691236517205
+; run: %transplant_45269_i64(-9223372036854775808, 0) == 9223372036854775807
+; run: %transplant_45269_i64(-6148914691236517206, -6148914691236517206) == 6148914691236517205
+; run: %transplant_45269_i64(-6148914691236517206, 65) == 6148914691236517205
+; run: %transplant_45269_i64(-1, -1) == 0
+; run: %transplant_45269_i64(-1, 0) == 0
+; run: %transplant_45269_i64(-1, 6148914691236517205) == 0
+; run: %transplant_45269_i64(0, -9223372036854775808) == 9223372036854775807
+; run: %transplant_45269_i64(0, -1) == 0
+; run: %transplant_45269_i64(0, 0) == -1
+; run: %transplant_45269_i64(0, 1) == -2
+; run: %transplant_45269_i64(0, 9223372036854775807) == -9223372036854775808
+; run: %transplant_45269_i64(1, 0) == -2
+; run: %transplant_45269_i64(1, 1) == -2
+; run: %transplant_45269_i64(1, 9223372036854775807) == -9223372036854775808
+; run: %transplant_45269_i64(2, 0) == -3
+; run: %transplant_45269_i64(2, 2) == -3
+; run: %transplant_45269_i64(13, 1) == -14
+; run: %transplant_45269_i64(13, 13) == -14
+; run: %transplant_45269_i64(42, -1) == 0
+; run: %transplant_45269_i64(42, 42) == -43
+; run: %transplant_45269_i64(63, 2) == -64
+; run: %transplant_45269_i64(63, 63) == -64
+; run: %transplant_45269_i64(64, 13) == -65
+; run: %transplant_45269_i64(64, 64) == -65
+; run: %transplant_45269_i64(65, 42) == -66
+; run: %transplant_45269_i64(65, 65) == -66
+; run: %transplant_45269_i64(6148914691236517205, 64) == -6148914691236517206
+; run: %transplant_45269_i64(6148914691236517205, 6148914691236517205) == -6148914691236517206
+; run: %transplant_45269_i64(9223372036854775807, 0) == -9223372036854775808
+; run: %transplant_45269_i64(9223372036854775807, 63) == -9223372036854775808
+; run: %transplant_45269_i64(9223372036854775807, 9223372036854775807) == -9223372036854775808
+
+function %transplant_42334_i8(i8) -> i8 {
+block0(v0: i8):
+    v1 = ineg v0
+    v2 = bnot v0
+    v3 = isub v1, v2
+    return v3
+}
+; run: %transplant_42334_i8(-128) == 1
+; run: %transplant_42334_i8(-86) == 1
+; run: %transplant_42334_i8(-1) == 1
+; run: %transplant_42334_i8(0) == 1
+; run: %transplant_42334_i8(1) == 1
+; run: %transplant_42334_i8(2) == 1
+; run: %transplant_42334_i8(7) == 1
+; run: %transplant_42334_i8(8) == 1
+; run: %transplant_42334_i8(9) == 1
+; run: %transplant_42334_i8(13) == 1
+; run: %transplant_42334_i8(42) == 1
+; run: %transplant_42334_i8(85) == 1
+; run: %transplant_42334_i8(127) == 1
+
+function %transplant_42334_i64(i64) -> i64 {
+block0(v0: i64):
+    v1 = ineg v0
+    v2 = bnot v0
+    v3 = isub v1, v2
+    return v3
+}
+; run: %transplant_42334_i64(-9223372036854775808) == 1
+; run: %transplant_42334_i64(-6148914691236517206) == 1
+; run: %transplant_42334_i64(-1) == 1
+; run: %transplant_42334_i64(0) == 1
+; run: %transplant_42334_i64(1) == 1
+; run: %transplant_42334_i64(2) == 1
+; run: %transplant_42334_i64(13) == 1
+; run: %transplant_42334_i64(42) == 1
+; run: %transplant_42334_i64(63) == 1
+; run: %transplant_42334_i64(64) == 1
+; run: %transplant_42334_i64(65) == 1
+; run: %transplant_42334_i64(6148914691236517205) == 1
+; run: %transplant_42334_i64(9223372036854775807) == 1
+
+function %transplant_41604_i8(i8) -> i8 {
+block0(v0: i8):
+    v1 = bnot v0
+    v2 = iconst.i8 13
+    v3 = iadd v1, v2
+    return v3
+}
+; run: %transplant_41604_i8(-128) == -116
+; run: %transplant_41604_i8(-86) == 98
+; run: %transplant_41604_i8(-1) == 13
+; run: %transplant_41604_i8(0) == 12
+; run: %transplant_41604_i8(1) == 11
+; run: %transplant_41604_i8(2) == 10
+; run: %transplant_41604_i8(7) == 5
+; run: %transplant_41604_i8(8) == 4
+; run: %transplant_41604_i8(9) == 3
+; run: %transplant_41604_i8(13) == -1
+; run: %transplant_41604_i8(42) == -30
+; run: %transplant_41604_i8(85) == -73
+; run: %transplant_41604_i8(127) == -115
+
+function %transplant_41604_i64(i64) -> i64 {
+block0(v0: i64):
+    v1 = bnot v0
+    v2 = iconst.i64 13
+    v3 = iadd v1, v2
+    return v3
+}
+; run: %transplant_41604_i64(-9223372036854775808) == -9223372036854775796
+; run: %transplant_41604_i64(-6148914691236517206) == 6148914691236517218
+; run: %transplant_41604_i64(-1) == 13
+; run: %transplant_41604_i64(0) == 12
+; run: %transplant_41604_i64(1) == 11
+; run: %transplant_41604_i64(2) == 10
+; run: %transplant_41604_i64(13) == -1
+; run: %transplant_41604_i64(42) == -30
+; run: %transplant_41604_i64(63) == -51
+; run: %transplant_41604_i64(64) == -52
+; run: %transplant_41604_i64(65) == -53
+; run: %transplant_41604_i64(6148914691236517205) == -6148914691236517193
+; run: %transplant_41604_i64(9223372036854775807) == -9223372036854775795
+
+function %transplant_42176_i8(i8) -> i8 {
+block0(v0: i8):
+    v1 = iconst.i8 13
+    v2 = bor v0, v1
+    v3 = iconst.i8 13
+    v4 = isub v2, v3
+    return v4
+}
+; run: %transplant_42176_i8(-128) == -128
+; run: %transplant_42176_i8(-86) == -94
+; run: %transplant_42176_i8(-1) == -14
+; run: %transplant_42176_i8(0) == 0
+; run: %transplant_42176_i8(1) == 0
+; run: %transplant_42176_i8(2) == 2
+; run: %transplant_42176_i8(7) == 2
+; run: %transplant_42176_i8(8) == 0
+; run: %transplant_42176_i8(9) == 0
+; run: %transplant_42176_i8(13) == 0
+; run: %transplant_42176_i8(42) == 34
+; run: %transplant_42176_i8(85) == 80
+; run: %transplant_42176_i8(127) == 114
+
+function %transplant_42176_i64(i64) -> i64 {
+block0(v0: i64):
+    v1 = iconst.i64 13
+    v2 = bor v0, v1
+    v3 = iconst.i64 13
+    v4 = isub v2, v3
+    return v4
+}
+; run: %transplant_42176_i64(-9223372036854775808) == -9223372036854775808
+; run: %transplant_42176_i64(-6148914691236517206) == -6148914691236517214
+; run: %transplant_42176_i64(-1) == -14
+; run: %transplant_42176_i64(0) == 0
+; run: %transplant_42176_i64(1) == 0
+; run: %transplant_42176_i64(2) == 2
+; run: %transplant_42176_i64(13) == 0
+; run: %transplant_42176_i64(42) == 34
+; run: %transplant_42176_i64(63) == 50
+; run: %transplant_42176_i64(64) == 64
+; run: %transplant_42176_i64(65) == 64
+; run: %transplant_42176_i64(6148914691236517205) == 6148914691236517200
+; run: %transplant_42176_i64(9223372036854775807) == 9223372036854775794
+
+function %transplant_41951_i8(i8) -> i8 {
+block0(v0: i8):
+    v1 = iconst.i32 1
+    v2 = ishl v0, v1
+    v3 = iconst.i8 13
+    v4 = imul v2, v3
+    return v4
+}
+; run: %transplant_41951_i8(-128) == 0
+; run: %transplant_41951_i8(-86) == 68
+; run: %transplant_41951_i8(-1) == -26
+; run: %transplant_41951_i8(0) == 0
+; run: %transplant_41951_i8(1) == 26
+; run: %transplant_41951_i8(2) == 52
+; run: %transplant_41951_i8(7) == -74
+; run: %transplant_41951_i8(8) == -48
+; run: %transplant_41951_i8(9) == -22
+; run: %transplant_41951_i8(13) == 82
+; run: %transplant_41951_i8(42) == 68
+; run: %transplant_41951_i8(85) == -94
+; run: %transplant_41951_i8(127) == -26
+
+function %transplant_41951_i64(i64) -> i64 {
+block0(v0: i64):
+    v1 = iconst.i32 1
+    v2 = ishl v0, v1
+    v3 = iconst.i64 13
+    v4 = imul v2, v3
+    return v4
+}
+; run: %transplant_41951_i64(-9223372036854775808) == 0
+; run: %transplant_41951_i64(-6148914691236517206) == 6148914691236517188
+; run: %transplant_41951_i64(-1) == -26
+; run: %transplant_41951_i64(0) == 0
+; run: %transplant_41951_i64(1) == 26
+; run: %transplant_41951_i64(2) == 52
+; run: %transplant_41951_i64(13) == 338
+; run: %transplant_41951_i64(42) == 1092
+; run: %transplant_41951_i64(63) == 1638
+; run: %transplant_41951_i64(64) == 1664
+; run: %transplant_41951_i64(65) == 1690
+; run: %transplant_41951_i64(6148914691236517205) == -6148914691236517214
+; run: %transplant_41951_i64(9223372036854775807) == -26

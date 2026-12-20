@@ -1,10 +1,11 @@
 //! S390x ISA: binary code emission.
 
-use crate::ir::{self, LibCall, MemFlagsData, TrapCode};
+use crate::ir::{LibCall, MemFlagsData, TrapCode};
 use crate::isa::CallConv;
 use crate::isa::s390x::abi::REG_SAVE_AREA_SIZE;
 use crate::isa::s390x::inst::*;
 use crate::isa::s390x::settings as s390x_settings;
+use crate::opts::AtomicRmwOp;
 use cranelift_control::ControlPlane;
 
 /// Debug macro for testing that a regpair is valid: that the high register is even, and the low
@@ -75,6 +76,7 @@ const OPCODE_BRAS: u16 = 0xa75;
 const OPCODE_BCR: u16 = 0xa74;
 const OPCODE_LDR: u16 = 0x28;
 const OPCODE_VLR: u16 = 0xe756;
+const OPCODE_LGRL: u16 = 0xc48;
 
 /// Type(s) of memory instructions available for mem_finalize.
 pub struct MemInstType {
@@ -229,7 +231,7 @@ pub fn mem_emit(
     opcode_rxy: Option<u16>,
     opcode_ril: Option<u16>,
     add_trap: bool,
-    sink: &mut MachBuffer<Inst>,
+    sink: &mut MachBuffers<Inst>,
     emit_info: &EmitInfo,
     state: &mut EmitState,
 ) {
@@ -272,12 +274,12 @@ pub fn mem_emit(
             );
         }
         &MemArg::Label { target } => {
-            sink.use_label_at_offset(sink.cur_offset(), target, LabelUse::BranchRIL);
+            let use_offset = sink.cur_offset();
+            sink.use_label_at_offset(use_offset, target, LabelUse::BranchRIL);
             put(sink, &enc_ril_b(opcode_ril.unwrap(), rd, 0));
         }
         &MemArg::Constant { constant } => {
-            let target = sink.get_label_for_constant(constant);
-            sink.use_label_at_offset(sink.cur_offset(), target, LabelUse::BranchRIL);
+            sink.use_constant(sink.cur_offset() + 2, constant, Reloc::S390xPCRel32Dbl, 2);
             put(sink, &enc_ril_b(opcode_ril.unwrap(), rd, 0));
         }
         &MemArg::Symbol {
@@ -303,7 +305,7 @@ pub fn mem_rs_emit(
     opcode_rs: Option<u16>,
     opcode_rsy: Option<u16>,
     add_trap: bool,
-    sink: &mut MachBuffer<Inst>,
+    sink: &mut MachBuffers<Inst>,
     emit_info: &EmitInfo,
     state: &mut EmitState,
 ) {
@@ -354,7 +356,7 @@ pub fn mem_imm8_emit(
     opcode_si: u16,
     opcode_siy: u16,
     add_trap: bool,
-    sink: &mut MachBuffer<Inst>,
+    sink: &mut MachBuffers<Inst>,
     emit_info: &EmitInfo,
     state: &mut EmitState,
 ) {
@@ -401,7 +403,7 @@ pub fn mem_imm16_emit(
     mem: &MemArg,
     opcode_sil: u16,
     add_trap: bool,
-    sink: &mut MachBuffer<Inst>,
+    sink: &mut MachBuffers<Inst>,
     emit_info: &EmitInfo,
     state: &mut EmitState,
 ) {
@@ -443,7 +445,7 @@ pub fn mem_vrx_emit(
     opcode: u16,
     m3: u8,
     add_trap: bool,
-    sink: &mut MachBuffer<Inst>,
+    sink: &mut MachBuffers<Inst>,
     emit_info: &EmitInfo,
     state: &mut EmitState,
 ) {
@@ -1396,15 +1398,16 @@ pub struct EmitState {
     /// for functions using the tail-call ABI.
     pub(crate) incoming_args_size: u32,
 
-    /// The user stack map for the upcoming instruction, as provided to
-    /// `pre_safepoint()`.
-    user_stack_map: Option<ir::UserStackMap>,
+    /// Tracks user stack maps for safepoint instructions.
+    stack_maps: StackMapEmitter<Inst>,
 
     /// Only used during fuzz-testing. Otherwise, it is a zero-sized struct and
     /// optimized away at compiletime. See [cranelift_control].
     ctrl_plane: ControlPlane,
 
     frame_layout: FrameLayout,
+
+    post_call_debug_tag_offset: Option<CodeOffset>,
 }
 
 impl MachInstEmitState<Inst> for EmitState {
@@ -1418,14 +1421,15 @@ impl MachInstEmitState<Inst> for EmitState {
             nominal_sp_offset: 0,
             outgoing_sp_offset: 0,
             incoming_args_size,
-            user_stack_map: None,
+            stack_maps: StackMapEmitter::default(),
             ctrl_plane,
             frame_layout: abi.frame_layout().clone(),
+            post_call_debug_tag_offset: None,
         }
     }
 
-    fn pre_safepoint(&mut self, user_stack_map: Option<ir::UserStackMap>) {
-        self.user_stack_map = user_stack_map;
+    fn stack_map_emitter(&mut self) -> &mut StackMapEmitter<Inst> {
+        &mut self.stack_maps
     }
 
     fn ctrl_plane_mut(&mut self) -> &mut ControlPlane {
@@ -1439,15 +1443,9 @@ impl MachInstEmitState<Inst> for EmitState {
     fn frame_layout(&self) -> &FrameLayout {
         &self.frame_layout
     }
-}
 
-impl EmitState {
-    fn take_stack_map(&mut self) -> Option<ir::UserStackMap> {
-        self.user_stack_map.take()
-    }
-
-    fn clear_post_insn(&mut self) {
-        self.user_stack_map = None;
+    fn post_call_debug_tag_offset_mut(&mut self) -> &mut Option<CodeOffset> {
+        &mut self.post_call_debug_tag_offset
     }
 }
 
@@ -1466,7 +1464,7 @@ impl MachInstEmit for Inst {
     type State = EmitState;
     type Info = EmitInfo;
 
-    fn emit(&self, sink: &mut MachBuffer<Inst>, emit_info: &Self::Info, state: &mut EmitState) {
+    fn emit(&self, sink: &mut MachBuffers<Inst>, emit_info: &Self::Info, state: &mut EmitState) {
         self.emit_with_alloc_consumer(sink, emit_info, state)
     }
 
@@ -1478,7 +1476,7 @@ impl MachInstEmit for Inst {
 impl Inst {
     fn emit_with_alloc_consumer(
         &self,
-        sink: &mut MachBuffer<Inst>,
+        sink: &mut MachBuffers<Inst>,
         emit_info: &EmitInfo,
         state: &mut EmitState,
     ) {
@@ -2127,6 +2125,249 @@ impl Inst {
                     state,
                 );
             }
+            &Inst::AtomicRmw128Loop {
+                op,
+                rd,
+                rn,
+                scratch1,
+                scratch2,
+                ref mem,
+            } => {
+                // rd = VR for previous value
+                // rn = operand value
+                // scratch1: regpair for previous value in GPRs
+                // scratch2: regpair for new value in GPRs
+
+                let loop_label = sink.get_label();
+
+                let scratch1_hi = scratch1.hi;
+                let scratch1_lo = scratch1.lo;
+                debug_assert_valid_regpair!(scratch1_hi.to_reg(), scratch1_lo.to_reg());
+                let scratch2_hi = scratch2.hi;
+                let scratch2_lo = scratch2.lo;
+                debug_assert_valid_regpair!(scratch2_hi.to_reg(), scratch2_lo.to_reg());
+
+                // Do an atomic load of the previous value into a VR
+                Inst::VecLoad {
+                    rd,
+                    mem: mem.clone(),
+                }
+                .emit_with_alloc_consumer(sink, emit_info, state);
+
+                // Load the previous value into a pair of GPRs
+                Inst::VecExtractLane {
+                    size: 64,
+                    rd: scratch1.hi,
+                    rn: rd.to_reg(),
+                    lane_imm: 0,
+                    lane_reg: zero_reg(),
+                }
+                .emit_with_alloc_consumer(sink, emit_info, state);
+                Inst::VecExtractLane {
+                    size: 64,
+                    rd: scratch1.lo,
+                    rn: rd.to_reg(),
+                    lane_imm: 1,
+                    lane_reg: zero_reg(),
+                }
+                .emit_with_alloc_consumer(sink, emit_info, state);
+
+                // This is where the compare-and-swap loop starts
+                sink.bind_label(loop_label, &mut state.ctrl_plane);
+
+                // Optionally, do some math to calculate the new value
+                match op {
+                    AtomicRmwOp::Add
+                    | AtomicRmwOp::Sub
+                    | AtomicRmwOp::And
+                    | AtomicRmwOp::Nand
+                    | AtomicRmwOp::Or
+                    | AtomicRmwOp::Xor
+                    | AtomicRmwOp::Smax
+                    | AtomicRmwOp::Smin
+                    | AtomicRmwOp::Umax
+                    | AtomicRmwOp::Umin => {
+                        let has_vxrs_ext3 = emit_info.isa_flags.has_vxrs_ext3();
+                        let is_minmax = matches!(
+                            op,
+                            AtomicRmwOp::Smax
+                                | AtomicRmwOp::Smin
+                                | AtomicRmwOp::Umax
+                                | AtomicRmwOp::Umin
+                        );
+
+                        if !is_minmax || has_vxrs_ext3 {
+                            let binary_op = match op {
+                                AtomicRmwOp::Add => VecBinaryOp::Add128,
+                                AtomicRmwOp::Sub => VecBinaryOp::Sub128,
+                                AtomicRmwOp::And => VecBinaryOp::And128,
+                                AtomicRmwOp::Nand => VecBinaryOp::NotAnd128,
+                                AtomicRmwOp::Or => VecBinaryOp::Orr128,
+                                AtomicRmwOp::Xor => VecBinaryOp::Xor128,
+                                // These require VXRS_EXT3, so use them if possible and otherwise
+                                // go through a fallback.
+                                AtomicRmwOp::Smax => VecBinaryOp::SMax128,
+                                AtomicRmwOp::Smin => VecBinaryOp::SMin128,
+                                AtomicRmwOp::Umax => VecBinaryOp::UMax128,
+                                AtomicRmwOp::Umin => VecBinaryOp::UMin128,
+                                _ => unreachable!(),
+                            };
+
+                            Inst::VecRRR {
+                                op: binary_op,
+                                rd,
+                                rn: rd.to_reg(),
+                                rm: rn,
+                            }
+                            .emit_with_alloc_consumer(sink, emit_info, state);
+
+                            // Load the new value into a pair of GPRs
+                            Inst::VecExtractLane {
+                                size: 64,
+                                rd: scratch2_hi,
+                                rn: rd.to_reg(),
+                                lane_imm: 0,
+                                lane_reg: zero_reg(),
+                            }
+                            .emit_with_alloc_consumer(sink, emit_info, state);
+                            Inst::VecExtractLane {
+                                size: 64,
+                                rd: scratch2_lo,
+                                rn: rd.to_reg(),
+                                lane_imm: 1,
+                                lane_reg: zero_reg(),
+                            }
+                            .emit_with_alloc_consumer(sink, emit_info, state);
+                        } else {
+                            // minmax fallbacks without VXRS_EXT3
+                            let lg_label = sink.get_label();
+                            let cmp_end_label = sink.get_label();
+
+                            let (a, b) = match op {
+                                AtomicRmwOp::Umax | AtomicRmwOp::Smax => (rd.to_reg(), rn),
+                                AtomicRmwOp::Umin | AtomicRmwOp::Smin => (rn, rd.to_reg()),
+                                _ => unreachable!(),
+                            };
+
+                            // Sets CC 1 if previous value should be kept
+                            match op {
+                                AtomicRmwOp::Umin | AtomicRmwOp::Umax => {
+                                    Inst::VecInt128UCmpHi {
+                                        tmp: rd,
+                                        rn: a,
+                                        rm: b,
+                                    }
+                                    .emit_with_alloc_consumer(sink, emit_info, state);
+                                }
+                                AtomicRmwOp::Smin | AtomicRmwOp::Smax => {
+                                    Inst::VecInt128SCmpHi {
+                                        tmp: rd,
+                                        rn: a,
+                                        rm: b,
+                                    }
+                                    .emit_with_alloc_consumer(sink, emit_info, state);
+                                }
+                                _ => unreachable!(),
+                            };
+
+                            // If CC 1, branch to larger than
+                            let opcode = 0xc04; // BCRL
+                            let use_offset = sink.cur_offset();
+                            sink.use_label_at_offset(use_offset, lg_label, LabelUse::BranchRIL);
+                            put(sink, &enc_ril_c(opcode, 4, 0));
+
+                            // If CC not 1, write new value
+
+                            // Load the new value into a pair of GPRs
+                            Inst::VecExtractLane {
+                                size: 64,
+                                rd: scratch2_hi,
+                                rn,
+                                lane_imm: 0,
+                                lane_reg: zero_reg(),
+                            }
+                            .emit_with_alloc_consumer(sink, emit_info, state);
+                            Inst::VecExtractLane {
+                                size: 64,
+                                rd: scratch2_lo,
+                                rn,
+                                lane_imm: 1,
+                                lane_reg: zero_reg(),
+                            }
+                            .emit_with_alloc_consumer(sink, emit_info, state);
+
+                            // Now jump past the other branch
+                            let opcode = 0xc04; // BCRL
+                            let use_offset = sink.cur_offset();
+                            sink.use_label_at_offset(
+                                use_offset,
+                                cmp_end_label,
+                                LabelUse::BranchRIL,
+                            );
+                            put(sink, &enc_ril_c(opcode, 15, 0));
+
+                            sink.bind_label(lg_label, &mut state.ctrl_plane);
+
+                            // If CC 1, keep previous value
+
+                            Inst::Mov64 {
+                                rd: scratch2_hi,
+                                rm: scratch1_hi.to_reg(),
+                            }
+                            .emit_with_alloc_consumer(sink, emit_info, state);
+                            Inst::Mov64 {
+                                rd: scratch2_lo,
+                                rm: scratch1_lo.to_reg(),
+                            }
+                            .emit_with_alloc_consumer(sink, emit_info, state);
+
+                            sink.bind_label(cmp_end_label, &mut state.ctrl_plane);
+                        }
+                    }
+                    AtomicRmwOp::Xchg => {
+                        // Load the new value into a pair of GPRs
+                        Inst::VecExtractLane {
+                            size: 64,
+                            rd: scratch2_hi,
+                            rn,
+                            lane_imm: 0,
+                            lane_reg: zero_reg(),
+                        }
+                        .emit_with_alloc_consumer(sink, emit_info, state);
+                        Inst::VecExtractLane {
+                            size: 64,
+                            rd: scratch2_lo,
+                            rn,
+                            lane_imm: 1,
+                            lane_reg: zero_reg(),
+                        }
+                        .emit_with_alloc_consumer(sink, emit_info, state);
+                    }
+                };
+
+                // Perform the CAS
+                Inst::AtomicCas128 {
+                    rd: scratch1,
+                    ri: scratch1.to_regpair(),
+                    rn: scratch2.to_regpair(),
+                    mem: mem.clone(),
+                }
+                .emit_with_alloc_consumer(sink, emit_info, state);
+
+                // Move the old value into a VR
+                Inst::MovToVec128 {
+                    rd,
+                    rn: scratch1_hi.to_reg(),
+                    rm: scratch1_lo.to_reg(),
+                }
+                .emit_with_alloc_consumer(sink, emit_info, state);
+
+                // If the comparison was not equal, try again
+                let opcode = 0xc04; // BCRL
+                let use_offset = sink.cur_offset();
+                sink.use_label_at_offset(use_offset, loop_label, LabelUse::BranchRIL);
+                put(sink, &enc_ril_c(opcode, 4, 0));
+            }
             &Inst::Loop { ref body, cond } => {
                 // This sequence is *one* instruction in the vcode, and is expanded only here at
                 // emission time, because it requires branching to internal labels.
@@ -2141,11 +2382,8 @@ impl Inst {
                         // Replace a CondBreak with a branch to done_label.
                         &Inst::CondBreak { cond } => {
                             let opcode = 0xc04; // BCRL
-                            sink.use_label_at_offset(
-                                sink.cur_offset(),
-                                done_label,
-                                LabelUse::BranchRIL,
-                            );
+                            let use_offset = sink.cur_offset();
+                            sink.use_label_at_offset(use_offset, done_label, LabelUse::BranchRIL);
                             put(sink, &enc_ril_c(opcode, cond.bits(), 0));
                         }
                         _ => inst.emit_with_alloc_consumer(sink, emit_info, state),
@@ -2153,7 +2391,8 @@ impl Inst {
                 }
 
                 let opcode = 0xc04; // BCRL
-                sink.use_label_at_offset(sink.cur_offset(), loop_label, LabelUse::BranchRIL);
+                let use_offset = sink.cur_offset();
+                sink.use_label_at_offset(use_offset, loop_label, LabelUse::BranchRIL);
                 put(sink, &enc_ril_c(opcode, cond.bits(), 0));
 
                 // Emit label at the end of the loop.
@@ -2186,6 +2425,39 @@ impl Inst {
                     rd, rn, &mem, opcode_rs, opcode_rsy, true, sink, emit_info, state,
                 );
             }
+            &Inst::AtomicCas128 {
+                rd,
+                ri,
+                rn,
+                ref mem,
+            } => {
+                let rd1 = rd.hi;
+                let rd2 = rd.lo;
+                debug_assert_valid_regpair!(rd1.to_reg(), rd2.to_reg());
+                let ri1 = ri.hi;
+                let ri2 = ri.lo;
+                debug_assert_valid_regpair!(ri1, ri2);
+                let rn1 = rn.hi;
+                let rn2 = rn.lo;
+                debug_assert_valid_regpair!(rn1, rn2);
+
+                debug_assert_eq!(rd1.to_reg(), ri1);
+                debug_assert_eq!(rd2.to_reg(), ri2);
+                let mem = mem.clone();
+
+                // CDSG
+                mem_rs_emit(
+                    rd1.to_reg(),
+                    rn1,
+                    &mem,
+                    None,
+                    Some(0xeb3e),
+                    true,
+                    sink,
+                    emit_info,
+                    state,
+                );
+            }
             &Inst::Fence => {
                 put(sink, &enc_e(0x07e0));
             }
@@ -2213,16 +2485,16 @@ impl Inst {
                     &Inst::Load32SExt8 { .. } => (None, Some(0xe376), None),         // LB
                     &Inst::Load32ZExt16 { .. } => (None, Some(0xe395), Some(0xc42)), // LLH, LLHRL
                     &Inst::Load32SExt16 { .. } => (Some(0x48), Some(0xe378), Some(0xc45)), // LH(Y), LHRL
-                    &Inst::Load64 { .. } => (None, Some(0xe304), Some(0xc48)), // LG, LGRL
-                    &Inst::Load64ZExt8 { .. } => (None, Some(0xe390), None),   // LLGC
-                    &Inst::Load64SExt8 { .. } => (None, Some(0xe377), None),   // LGB
+                    &Inst::Load64 { .. } => (None, Some(0xe304), Some(OPCODE_LGRL)), // LG, LGRL
+                    &Inst::Load64ZExt8 { .. } => (None, Some(0xe390), None),         // LLGC
+                    &Inst::Load64SExt8 { .. } => (None, Some(0xe377), None),         // LGB
                     &Inst::Load64ZExt16 { .. } => (None, Some(0xe391), Some(0xc46)), // LLGH, LLGHRL
                     &Inst::Load64SExt16 { .. } => (None, Some(0xe315), Some(0xc44)), // LGH, LGHRL
                     &Inst::Load64ZExt32 { .. } => (None, Some(0xe316), Some(0xc4e)), // LLGF, LLGFRL
                     &Inst::Load64SExt32 { .. } => (None, Some(0xe314), Some(0xc4c)), // LGF, LGFRL
-                    &Inst::LoadRev16 { .. } => (None, Some(0xe31f), None),     // LRVH
-                    &Inst::LoadRev32 { .. } => (None, Some(0xe31e), None),     // LRV
-                    &Inst::LoadRev64 { .. } => (None, Some(0xe30f), None),     // LRVG
+                    &Inst::LoadRev16 { .. } => (None, Some(0xe31f), None),           // LRVH
+                    &Inst::LoadRev32 { .. } => (None, Some(0xe31e), None),           // LRV
+                    &Inst::LoadRev64 { .. } => (None, Some(0xe30f), None),           // LRVG
                     _ => unreachable!(),
                 };
                 let rd = rd.to_reg();
@@ -2462,19 +2734,39 @@ impl Inst {
                 rd,
                 ref symbol_reloc,
             } => {
-                let reg = writable_spilltmp_reg().to_reg();
-                put(sink, &enc_ri_b(OPCODE_BRAS, reg, 12));
-                let (reloc, name, offset) = match &**symbol_reloc {
-                    SymbolReloc::Absolute { name, offset } => (Reloc::Abs8, name, *offset),
-                    SymbolReloc::TlsGd { name } => (Reloc::S390xTlsGd64, name, 0),
-                };
-                sink.add_reloc(reloc, name, offset);
-                sink.put8(0);
-                let inst = Inst::Load64 {
-                    rd,
-                    mem: MemArg::reg(reg, MemFlagsData::trusted()),
-                };
-                inst.emit(sink, emit_info, state);
+                // Helper: emit  BRAS %r1, 12 ; .8byte <reloc> ; LG rd, 0(%r1)
+                let mut emit_bras_literal =
+                    |sink: &mut MachBuffers<Inst>,
+                     reloc: Reloc,
+                     name: &ExternalName,
+                     addend: i64| {
+                        let reg = writable_spilltmp_reg().to_reg();
+                        put(sink, &enc_ri_b(OPCODE_BRAS, reg, 12));
+                        sink.add_reloc(reloc, name, addend);
+                        sink.put8(0);
+                        Inst::Load64 {
+                            rd,
+                            mem: MemArg::reg(reg, MemFlagsData::trusted()),
+                        }
+                        .emit(sink, emit_info, state);
+                    };
+
+                match &**symbol_reloc {
+                    // PIC GOT-indirect load:
+                    //   LGRL  rd, sym@GOTENT   (R_390_GOTENT: PC-relative load from GOT entry)
+                    SymbolReloc::Got { name } => {
+                        let reloc_offset = sink.cur_offset() + 2;
+                        sink.add_reloc_at_offset(reloc_offset, Reloc::S390xGOTRel32Dbl, name, 2);
+                        put(sink, &enc_ril_b(OPCODE_LGRL, rd.to_reg(), 0));
+                    }
+                    // Non-PIC: BRAS over an embedded 8-byte absolute literal.
+                    SymbolReloc::Absolute { name, offset } => {
+                        emit_bras_literal(sink, Reloc::Abs8, name, *offset);
+                    }
+                    SymbolReloc::TlsGd { name } => {
+                        emit_bras_literal(sink, Reloc::S390xTlsGd64, name, 0);
+                    }
+                }
             }
 
             &Inst::FpuMove32 { rd, rn } => {
@@ -3487,11 +3779,11 @@ impl Inst {
                         &enc_rr(opcode, link.to_reg(), *reg)
                     }
                 };
-                if let Some(s) = state.take_stack_map() {
-                    let offset = sink.cur_offset() + enc.len() as u32;
-                    sink.push_user_stack_map(state, offset, s);
-                }
                 put(sink, enc);
+                if let Some(s) = state.stack_maps.take(sink) {
+                    let offset = sink.cur_offset();
+                    state.stack_maps.push(sink, &state.frame_layout, offset, s);
+                }
 
                 if let Some(try_call) = info.try_call_info.as_ref() {
                     sink.add_try_call_site(
@@ -3501,12 +3793,14 @@ impl Inst {
                 } else {
                     sink.add_call_site();
                 }
+                state.post_call_debug_tag_offset = Some(sink.cur_offset());
 
                 state.nominal_sp_offset -= info.callee_pop_size;
                 assert_eq!(state.nominal_sp_offset, 0);
 
                 if info.patchable {
-                    sink.add_patchable_call_site(sink.cur_offset() - start);
+                    let call_len = sink.cur_offset() - start;
+                    sink.add_patchable_call_site(call_len);
                 } else {
                     state.outgoing_sp_offset = info.callee_pop_size;
                     for inst in S390xMachineDeps::gen_retval_loads(info) {
@@ -3565,6 +3859,7 @@ impl Inst {
 
                 put(sink, &enc_ril_b(opcode, gpr(14), 0));
                 sink.add_call_site();
+                state.post_call_debug_tag_offset = Some(sink.cur_offset());
             }
             &Inst::Args { .. } => {}
             &Inst::Rets { .. } => {}
@@ -3641,7 +3936,8 @@ impl Inst {
 
                 // Branch to the default target if the given default condition is true.
                 let opcode = 0xc04; // BCRL
-                sink.use_label_at_offset(sink.cur_offset(), default, LabelUse::BranchRIL);
+                let use_offset = sink.cur_offset();
+                sink.use_label_at_offset(use_offset, default, LabelUse::BranchRIL);
                 put(sink, &enc_ril_c(opcode, default_cond.bits(), 0));
 
                 // Set temp register to address of jump table.
@@ -3724,7 +4020,8 @@ impl Inst {
 
                 // brct PROBE_COUNT, LOOP_START
                 let opcode = 0xa76; // BRCT
-                sink.use_label_at_offset(sink.cur_offset(), loop_start, LabelUse::BranchRI);
+                let use_offset = sink.cur_offset();
+                sink.use_label_at_offset(use_offset, loop_start, LabelUse::BranchRI);
                 put(sink, &enc_ri_b(opcode, probe_count.to_reg(), 0));
             }
 
@@ -3746,7 +4043,5 @@ impl Inst {
                 // Nothing.
             }
         }
-
-        state.clear_post_insn();
     }
 }

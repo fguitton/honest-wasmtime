@@ -156,16 +156,51 @@ impl AMode {
         }
     }
 
-    /// Retrieve a MachLabel that corresponds to this addressing mode, if it exists.
-    pub(crate) fn get_label_with_sink(&self, sink: &mut MachBuffer<Inst>) -> Option<MachLabel> {
+    /// The label or constant that this addressing mode refers to, if any.
+    pub(crate) fn pc_rel_target(&self) -> Option<PcRelTarget> {
         match self {
-            &AMode::Const(addr) => Some(sink.get_label_for_constant(addr)),
-            &AMode::Label(label) => Some(label),
+            &AMode::Const(constant) => Some(PcRelTarget::Constant(constant)),
+            &AMode::Label(label) => Some(PcRelTarget::Label(label)),
             &AMode::RegOffset(..)
             | &AMode::SPOffset(..)
             | &AMode::FPOffset(..)
             | &AMode::IncomingArg(..)
             | &AMode::SlotOffset(..) => None,
+        }
+    }
+}
+
+/// The label or constant that an `auipc` and the instruction after it refer to.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum PcRelTarget {
+    Label(MachLabel),
+    Constant(VCodeConstant),
+}
+
+impl PcRelTarget {
+    /// Makes the `auipc` at the current offset refer to the target.
+    pub(crate) fn use_hi20(self, sink: &mut MachBuffers<Inst>) {
+        let offset = sink.cur_offset();
+        match self {
+            PcRelTarget::Label(label) => {
+                sink.use_label_at_offset(offset, label, LabelUse::PCRelHi20)
+            }
+            PcRelTarget::Constant(constant) => {
+                sink.use_constant(offset, constant, Reloc::RiscvPCRelHi20, 0)
+            }
+        }
+    }
+
+    /// Makes the instruction after the `auipc`, at the current offset, refer to the target.
+    pub(crate) fn use_lo12(self, sink: &mut MachBuffers<Inst>) {
+        let offset = sink.cur_offset();
+        match self {
+            PcRelTarget::Label(label) => {
+                sink.use_label_at_offset(offset, label, LabelUse::PCRelLo12I)
+            }
+            PcRelTarget::Constant(constant) => {
+                sink.use_constant(offset, constant, Reloc::RiscvPCRelLo12I, 0)
+            }
         }
     }
 }
@@ -501,8 +536,12 @@ impl FpuOPRR {
             Self::FmvXFmt => format!("fmv.x.{fmv_width}"),
             Self::FmvFmtX => format!("fmv.{fmv_width}.x"),
 
+            Self::FcvtSH => "fcvt.s.h".to_string(),
+            Self::FcvtHS => "fcvt.h.s".to_string(),
             Self::FcvtSD => "fcvt.s.d".to_string(),
             Self::FcvtDS => "fcvt.d.s".to_string(),
+            Self::FcvtDH => "fcvt.d.h".to_string(),
+            Self::FcvtHD => "fcvt.h.d".to_string(),
         }
     }
 
@@ -540,8 +579,12 @@ impl FpuOPRR {
             Self::FcvtFmtLu => 0b00011,
             Self::FmvXFmt => 0b00000,
             Self::FmvFmtX => 0b00000,
+            Self::FcvtSH => 0b00010,
+            Self::FcvtHS => 0b00000,
             Self::FcvtSD => 0b00001,
             Self::FcvtDS => 0b00000,
+            Self::FcvtDH => 0b00010,
+            Self::FcvtHD => 0b00001,
         }
     }
 
@@ -560,8 +603,12 @@ impl FpuOPRR {
             Self::FcvtFmtLu => 0b11010,
             Self::FmvXFmt => 0b11100,
             Self::FmvFmtX => 0b11110,
-            Self::FcvtSD => 0b01000,
-            Self::FcvtDS => 0b01000,
+            Self::FcvtSH
+            | Self::FcvtHS
+            | Self::FcvtSD
+            | Self::FcvtDS
+            | Self::FcvtDH
+            | Self::FcvtHD => 0b01000,
         }
     }
 

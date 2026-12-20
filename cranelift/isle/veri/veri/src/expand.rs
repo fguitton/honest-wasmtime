@@ -10,13 +10,15 @@ use std::collections::{HashMap, HashSet};
 #[derive(Debug, Clone)]
 pub enum Constrain {
     Match(BindingId, Constraint),
+    Equal(BindingId, BindingId),
     NotAll(Vec<Constrain>),
 }
 
 impl Constrain {
-    fn bindings(&self) -> Vec<BindingId> {
+    pub fn bindings(&self) -> Vec<BindingId> {
         match self {
             Constrain::Match(binding_id, _) => vec![*binding_id],
+            Constrain::Equal(a, b) => vec![*a, *b],
             Constrain::NotAll(constrains) => constrains.iter().flat_map(|c| c.bindings()).collect(),
         }
     }
@@ -26,6 +28,7 @@ impl Constrain {
             Constrain::Match(binding_id, constraint) => {
                 Constrain::Match(reindex.id(*binding_id), *constraint)
             }
+            Constrain::Equal(a, b) => Constrain::Equal(reindex.id(*a), reindex.id(*b)),
             Constrain::NotAll(constrains) => {
                 Constrain::NotAll(constrains.iter().map(|c| c.substitute(reindex)).collect())
             }
@@ -66,8 +69,8 @@ impl Expansion {
                         return false;
                     }
                 }
-                Constrain::NotAll(_) => {
-                    // Conservatively assume negated constraints can be met.
+                Constrain::Equal(..) | Constrain::NotAll(_) => {
+                    // Conservatively assume these can be met.
                     continue;
                 }
             }
@@ -213,6 +216,28 @@ impl Expansion {
 
         // Result.
         self.result = reindex.id(self.result);
+
+        // Equals.
+        //
+        // Rebuild the equality sets with the reindex applied, so that the
+        // deleted `target` binding is replaced by `replace`. Without this, a
+        // deleted binding can linger in the disjoint set (possibly as a set
+        // representative), and `equalities()` would later return a reference to
+        // a binding that no longer exists.
+        let mut equals = DisjointSets::default();
+        for i in 0..self.bindings.len() {
+            let binding_id = i.try_into().unwrap();
+            if let Some(eq) = self.equals.find(binding_id)
+                && eq != binding_id
+            {
+                let a = reindex.id(binding_id);
+                let b = reindex.id(eq);
+                if a != b {
+                    equals.merge(a, b);
+                }
+            }
+        }
+        self.equals = equals;
     }
 }
 
@@ -760,10 +785,20 @@ impl Application {
             }
         }
 
+        // Collect the equalities required.
+        for i in 0..rule_set.bindings.len() {
+            let binding_id = i.try_into().unwrap();
+            if let Some(equal_binding_id) = rule.equals.find(binding_id)
+                && equal_binding_id != binding_id
+            {
+                let a = self.add_binding(rule_set, binding_id);
+                let b = self.add_binding(rule_set, equal_binding_id);
+                constraints.push(Constrain::Equal(a, b));
+            }
+        }
+
         // Require their negation.
         self.expansion.constrain(Constrain::NotAll(constraints));
-
-        // TODO(mbm): negation of equality constraints
     }
 
     fn add_binding(&mut self, rule_set: &RuleSet, binding_id: BindingId) -> BindingId {
@@ -884,7 +919,9 @@ impl Reindex {
                 field: *field,
             },
 
-            Binding::Iterator { .. } => unimplemented!("iterator bindings not supported"),
+            Binding::Iterator { source } => Binding::Iterator {
+                source: self.id(*source),
+            },
         }
     }
 }

@@ -798,16 +798,8 @@ pub enum HeapType {
     /// The abstract `exn` heap type represents a reference to any
     /// kind of exception.
     ///
-    /// This is a supertype of the internal concrete exception heap
-    /// types and the `noexn` heap type.
+    /// This is a supertype of the `noexn` heap type.
     Exn,
-
-    /// A concrete exception object with a specific tag.
-    ///
-    /// These are internal, not exposed at the Wasm level, but useful
-    /// in our implementation and host API. These are subtypes of
-    /// `exn` and supertypes of `noexn`.
-    ConcreteExn(ExnType),
 
     /// A reference to a continuation of a specific, concrete type.
     ///
@@ -838,6 +830,60 @@ pub enum HeapType {
     NoExn,
 }
 
+/// A top heap type.
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Hash)]
+pub enum HeapTopType {
+    /// The common supertype of all external references.
+    Extern,
+    /// The common supertype of all internal references.
+    Any,
+    /// The common supertype of all function references.
+    Func,
+    /// The common supertype of all exception references.
+    Exn,
+    /// The common supertype of all continuation references.
+    Cont,
+}
+
+/// A bottom heap type.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub enum HeapBottomType {
+    /// The common subtype of all external references.
+    NoExtern,
+    /// The common subtype of all internal references.
+    None,
+    /// The common subtype of all function references.
+    NoFunc,
+    /// The common subtype of all exception references.
+    NoExn,
+    /// The common subtype of all continuation references.
+    NoCont,
+}
+
+impl From<HeapTopType> for HeapType {
+    fn from(value: HeapTopType) -> Self {
+        match value {
+            HeapTopType::Extern => Self::Extern,
+            HeapTopType::Any => Self::Any,
+            HeapTopType::Func => Self::Func,
+            HeapTopType::Exn => Self::Exn,
+            HeapTopType::Cont => Self::Cont,
+        }
+    }
+}
+
+impl From<HeapBottomType> for HeapType {
+    fn from(value: HeapBottomType) -> Self {
+        match value {
+            HeapBottomType::NoExtern => Self::NoExtern,
+            HeapBottomType::None => Self::None,
+            HeapBottomType::NoFunc => Self::NoFunc,
+            HeapBottomType::NoExn => Self::NoExn,
+            HeapBottomType::NoCont => Self::NoCont,
+        }
+    }
+}
+
 impl Display for HeapType {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -855,7 +901,6 @@ impl Display for HeapType {
             HeapType::ConcreteArray(ty) => write!(f, "(concrete array {:?})", ty.type_index()),
             HeapType::ConcreteStruct(ty) => write!(f, "(concrete struct {:?})", ty.type_index()),
             HeapType::ConcreteCont(ty) => write!(f, "(concrete cont {:?})", ty.type_index()),
-            HeapType::ConcreteExn(ty) => write!(f, "(concrete exn {:?})", ty.type_index()),
             HeapType::Cont => write!(f, "cont"),
             HeapType::NoCont => write!(f, "nocont"),
             HeapType::Exn => write!(f, "exn"),
@@ -889,13 +934,6 @@ impl From<ContType> for HeapType {
     #[inline]
     fn from(f: ContType) -> Self {
         HeapType::ConcreteCont(f)
-    }
-}
-
-impl From<ExnType> for HeapType {
-    #[inline]
-    fn from(e: ExnType) -> Self {
-        HeapType::ConcreteExn(e)
     }
 }
 
@@ -963,7 +1001,6 @@ impl HeapType {
                 | HeapType::ConcreteArray(_)
                 | HeapType::ConcreteStruct(_)
                 | HeapType::ConcreteCont(_)
-                | HeapType::ConcreteExn(_)
         )
     }
 
@@ -1051,31 +1088,16 @@ impl HeapType {
         self.as_concrete_struct().unwrap()
     }
 
-    /// Is this a concrete, user-defined exception type?
-    pub fn is_concrete_exn(&self) -> bool {
-        matches!(self, HeapType::ConcreteExn(_))
-    }
-
-    /// Get the underlying concrete, user-defined exception type, if any.
-    ///
-    /// Returns `None` if this is not a concrete exception type.
-    pub fn as_concrete_exn(&self) -> Option<&ExnType> {
-        match self {
-            HeapType::ConcreteExn(e) => Some(e),
-            _ => None,
-        }
-    }
-
     /// Get the top type of this heap type's type hierarchy.
     ///
-    /// The returned heap type is a supertype of all types in this heap type's
-    /// type hierarchy.
+    /// The returned type represents a supertype of all types in this heap
+    /// type's type hierarchy.
     #[inline]
-    pub fn top(&self) -> HeapType {
+    pub fn top(&self) -> HeapTopType {
         match self {
-            HeapType::Func | HeapType::ConcreteFunc(_) | HeapType::NoFunc => HeapType::Func,
+            HeapType::Func | HeapType::ConcreteFunc(_) | HeapType::NoFunc => HeapTopType::Func,
 
-            HeapType::Extern | HeapType::NoExtern => HeapType::Extern,
+            HeapType::Extern | HeapType::NoExtern => HeapTopType::Extern,
 
             HeapType::Any
             | HeapType::Eq
@@ -1084,11 +1106,11 @@ impl HeapType {
             | HeapType::ConcreteArray(_)
             | HeapType::Struct
             | HeapType::ConcreteStruct(_)
-            | HeapType::None => HeapType::Any,
+            | HeapType::None => HeapTopType::Any,
 
-            HeapType::Cont | HeapType::ConcreteCont(_) | HeapType::NoCont => HeapType::Cont,
+            HeapType::Cont | HeapType::ConcreteCont(_) | HeapType::NoCont => HeapTopType::Cont,
 
-            HeapType::Exn | HeapType::ConcreteExn(_) | HeapType::NoExn => HeapType::Exn,
+            HeapType::Exn | HeapType::NoExn => HeapTopType::Exn,
         }
     }
 
@@ -1105,14 +1127,14 @@ impl HeapType {
 
     /// Get the bottom type of this heap type's type hierarchy.
     ///
-    /// The returned heap type is a subtype of all types in this heap type's
+    /// The returned type represents a subtype of all types in this heap type's
     /// type hierarchy.
     #[inline]
-    pub fn bottom(&self) -> HeapType {
+    pub fn bottom(&self) -> HeapBottomType {
         match self {
-            HeapType::Extern | HeapType::NoExtern => HeapType::NoExtern,
+            HeapType::Extern | HeapType::NoExtern => HeapBottomType::NoExtern,
 
-            HeapType::Func | HeapType::ConcreteFunc(_) | HeapType::NoFunc => HeapType::NoFunc,
+            HeapType::Func | HeapType::ConcreteFunc(_) | HeapType::NoFunc => HeapBottomType::NoFunc,
 
             HeapType::Any
             | HeapType::Eq
@@ -1121,11 +1143,11 @@ impl HeapType {
             | HeapType::ConcreteArray(_)
             | HeapType::Struct
             | HeapType::ConcreteStruct(_)
-            | HeapType::None => HeapType::None,
+            | HeapType::None => HeapBottomType::None,
 
-            HeapType::Cont | HeapType::ConcreteCont(_) | HeapType::NoCont => HeapType::NoCont,
+            HeapType::Cont | HeapType::ConcreteCont(_) | HeapType::NoCont => HeapBottomType::NoCont,
 
-            HeapType::Exn | HeapType::ConcreteExn(_) | HeapType::NoExn => HeapType::NoExn,
+            HeapType::Exn | HeapType::NoExn => HeapBottomType::NoExn,
         }
     }
 
@@ -1233,12 +1255,8 @@ impl HeapType {
             (HeapType::Any, HeapType::Any) => true,
             (HeapType::Any, _) => false,
 
-            (HeapType::NoExn, HeapType::Exn | HeapType::ConcreteExn(_) | HeapType::NoExn) => true,
+            (HeapType::NoExn, HeapType::Exn | HeapType::NoExn) => true,
             (HeapType::NoExn, _) => false,
-
-            (HeapType::ConcreteExn(_), HeapType::Exn) => true,
-            (HeapType::ConcreteExn(a), HeapType::ConcreteExn(b)) => a.matches(b),
-            (HeapType::ConcreteExn(_), _) => false,
 
             (HeapType::Exn, HeapType::Exn) => true,
             (HeapType::Exn, _) => false,
@@ -1289,7 +1307,6 @@ impl HeapType {
             HeapType::ConcreteArray(ty) => ty.comes_from_same_engine(engine),
             HeapType::ConcreteStruct(ty) => ty.comes_from_same_engine(engine),
             HeapType::ConcreteCont(ty) => ty.comes_from_same_engine(engine),
-            HeapType::ConcreteExn(ty) => ty.comes_from_same_engine(engine),
         }
     }
 
@@ -1321,9 +1338,6 @@ impl HeapType {
             }
             HeapType::Exn => WasmHeapType::Exn,
             HeapType::NoExn => WasmHeapType::NoExn,
-            HeapType::ConcreteExn(e) => {
-                WasmHeapType::ConcreteExn(EngineOrModuleTypeIndex::Engine(e.type_index()))
-            }
         }
     }
 
@@ -1340,13 +1354,13 @@ impl HeapType {
             WasmHeapType::Struct => HeapType::Struct,
             WasmHeapType::None => HeapType::None,
             WasmHeapType::ConcreteFunc(EngineOrModuleTypeIndex::Engine(idx)) => {
-                HeapType::ConcreteFunc(FuncType::from_shared_type_index(engine, *idx))
+                HeapType::ConcreteFunc(FuncType::from_shared_type_index(engine, *idx).unwrap())
             }
             WasmHeapType::ConcreteArray(EngineOrModuleTypeIndex::Engine(idx)) => {
-                HeapType::ConcreteArray(ArrayType::from_shared_type_index(engine, *idx))
+                HeapType::ConcreteArray(ArrayType::from_shared_type_index(engine, *idx).unwrap())
             }
             WasmHeapType::ConcreteStruct(EngineOrModuleTypeIndex::Engine(idx)) => {
-                HeapType::ConcreteStruct(StructType::from_shared_type_index(engine, *idx))
+                HeapType::ConcreteStruct(StructType::from_shared_type_index(engine, *idx).unwrap())
             }
 
             WasmHeapType::ConcreteFunc(EngineOrModuleTypeIndex::Module(_))
@@ -1364,13 +1378,14 @@ impl HeapType {
             WasmHeapType::Cont => HeapType::Cont,
             WasmHeapType::NoCont => HeapType::NoCont,
             WasmHeapType::ConcreteCont(EngineOrModuleTypeIndex::Engine(idx)) => {
-                HeapType::ConcreteCont(ContType::from_shared_type_index(engine, *idx))
+                HeapType::ConcreteCont(ContType::from_shared_type_index(engine, *idx).unwrap())
             }
-            WasmHeapType::Exn => HeapType::Exn,
+            // Concrete exception types are an implementation detail of
+            // Wasmtime that Wasm can't name, so they're only `exn` here.
+            WasmHeapType::Exn | WasmHeapType::ConcreteExn(EngineOrModuleTypeIndex::Engine(_)) => {
+                HeapType::Exn
+            }
             WasmHeapType::NoExn => HeapType::NoExn,
-            WasmHeapType::ConcreteExn(EngineOrModuleTypeIndex::Engine(idx)) => {
-                HeapType::ConcreteExn(ExnType::from_shared_type_index(engine, *idx))
-            }
         }
     }
 
@@ -1380,7 +1395,6 @@ impl HeapType {
             HeapType::ConcreteFunc(f) => Some(&f.registered_type),
             HeapType::ConcreteArray(a) => Some(&a.registered_type),
             HeapType::ConcreteStruct(a) => Some(&a.registered_type),
-            HeapType::ConcreteExn(e) => Some(&e.registered_type),
 
             HeapType::Extern
             | HeapType::NoExtern
@@ -1402,10 +1416,8 @@ impl HeapType {
     #[inline]
     pub(crate) fn is_vmgcref_type(&self) -> bool {
         match self.top() {
-            Self::Any | Self::Extern | Self::Exn => true,
-            Self::Func => false,
-            Self::Cont => false,
-            ty => unreachable!("not a top type: {ty:?}"),
+            HeapTopType::Any | HeapTopType::Extern | HeapTopType::Exn => true,
+            HeapTopType::Func | HeapTopType::Cont => false,
         }
     }
 
@@ -1427,7 +1439,6 @@ impl HeapType {
             ConcreteArray(ty) => Some(ty.registered_type),
             ConcreteStruct(ty) => Some(ty.registered_type),
             ConcreteCont(ty) => Some(ty.registered_type),
-            ConcreteExn(ty) => Some(ty.registered_type),
             Extern | NoExtern | Func | NoFunc | Any | Eq | I31 | Array | Struct | Cont | NoCont
             | Exn | NoExn | None => Option::None,
         }
@@ -1496,7 +1507,7 @@ impl ExternType {
         match ty {
             EntityType::Function(idx) => match idx {
                 EngineOrModuleTypeIndex::Engine(e) => {
-                    FuncType::from_shared_type_index(engine, *e).into()
+                    FuncType::from_shared_type_index(engine, *e).unwrap().into()
                 }
                 EngineOrModuleTypeIndex::Module(m) => {
                     let subty = &types[*m];
@@ -1886,7 +1897,8 @@ impl StructType {
     ///
     /// # Panics
     ///
-    /// Panics if any given field type is not associated with the given engine.
+    /// Panics if any given field type, or the supertype, is not associated
+    /// with the given engine.
     pub fn with_finality_and_supertype(
         engine: &Engine,
         finality: Finality,
@@ -1926,6 +1938,7 @@ impl StructType {
             .try_collect()?;
 
         if let Some(supertype) = supertype {
+            assert!(supertype.comes_from_same_engine(engine));
             ensure!(
                 supertype.finality().is_non_final(),
                 "cannot create a subtype of a final supertype"
@@ -1960,9 +1973,9 @@ impl StructType {
 
     /// Get the supertype of this struct type, if any.
     pub fn supertype(&self) -> Option<Self> {
-        self.registered_type
-            .supertype
-            .map(|ty| Self::from_shared_type_index(self.engine(), ty.unwrap_engine_type_index()))
+        self.registered_type.supertype.map(|ty| {
+            Self::from_shared_type_index(self.engine(), ty.unwrap_engine_type_index()).unwrap()
+        })
     }
 
     /// Get the `i`th field type.
@@ -2081,9 +2094,19 @@ impl StructType {
         })
     }
 
-    pub(crate) fn from_shared_type_index(engine: &Engine, index: VMSharedTypeIndex) -> StructType {
-        let ty = RegisteredType::root(engine, index);
-        Self::from_registered_type(ty)
+    /// Get the type registered for `index`.
+    ///
+    /// Returns `None` if `index` does not name a registered type of this
+    /// shape, since indices may come from the untrusted GC heap.
+    pub(crate) fn from_shared_type_index(
+        engine: &Engine,
+        index: VMSharedTypeIndex,
+    ) -> Option<StructType> {
+        let ty = RegisteredType::try_root(engine, index)?;
+        if !ty.is_struct() {
+            return None;
+        }
+        Some(Self::from_registered_type(ty))
     }
 
     pub(crate) fn from_registered_type(registered_type: RegisteredType) -> Self {
@@ -2153,7 +2176,8 @@ impl ArrayType {
     ///
     /// # Panics
     ///
-    /// Panics if the given field type is not associated with the given engine.
+    /// Panics if the given field type, or the supertype, is not associated
+    /// with the given engine.
     pub fn with_finality_and_supertype(
         engine: &Engine,
         finality: Finality,
@@ -2206,9 +2230,9 @@ impl ArrayType {
 
     /// Get the supertype of this array type, if any.
     pub fn supertype(&self) -> Option<Self> {
-        self.registered_type
-            .supertype
-            .map(|ty| Self::from_shared_type_index(self.engine(), ty.unwrap_engine_type_index()))
+        self.registered_type.supertype.map(|ty| {
+            Self::from_shared_type_index(self.engine(), ty.unwrap_engine_type_index()).unwrap()
+        })
     }
 
     /// Get this array's underlying field type.
@@ -2322,9 +2346,19 @@ impl ArrayType {
         })
     }
 
-    pub(crate) fn from_shared_type_index(engine: &Engine, index: VMSharedTypeIndex) -> ArrayType {
-        let ty = RegisteredType::root(engine, index);
-        Self::from_registered_type(ty)
+    /// Get the type registered for `index`.
+    ///
+    /// Returns `None` if `index` does not name a registered type of this
+    /// shape, since indices may come from the untrusted GC heap.
+    pub(crate) fn from_shared_type_index(
+        engine: &Engine,
+        index: VMSharedTypeIndex,
+    ) -> Option<ArrayType> {
+        let ty = RegisteredType::try_root(engine, index)?;
+        if !ty.is_array() {
+            return None;
+        }
+        Some(Self::from_registered_type(ty))
     }
 
     pub(crate) fn from_registered_type(registered_type: RegisteredType) -> Self {
@@ -2422,8 +2456,8 @@ impl FuncType {
     ///
     /// # Panics
     ///
-    /// Panics if any parameter or value type is not associated with the given
-    /// engine.
+    /// Panics if any parameter or value type, or the supertype, is not
+    /// associated with the given engine.
     pub fn with_finality_and_supertype(
         engine: &Engine,
         finality: Finality,
@@ -2542,9 +2576,9 @@ impl FuncType {
 
     /// Get the supertype of this function type, if any.
     pub fn supertype(&self) -> Option<Self> {
-        self.registered_type
-            .supertype
-            .map(|ty| Self::from_shared_type_index(self.engine(), ty.unwrap_engine_type_index()))
+        self.registered_type.supertype.map(|ty| {
+            Self::from_shared_type_index(self.engine(), ty.unwrap_engine_type_index()).unwrap()
+        })
     }
 
     /// Get the `i`th parameter type.
@@ -2604,18 +2638,9 @@ impl FuncType {
     pub fn matches(&self, other: &FuncType) -> bool {
         assert!(self.comes_from_same_engine(other.engine()));
 
-        // Avoid matching on structure for subtyping checks when we have
-        // precisely the same type.
-        if self.type_index() == other.type_index() {
-            return true;
-        }
-
-        Self::matches_impl(
-            self.params(),
-            other.params(),
-            self.results(),
-            other.results(),
-        )
+        self.engine()
+            .signatures()
+            .is_subtype(self.type_index(), other.type_index())
     }
 
     fn matches_impl(
@@ -2695,9 +2720,19 @@ impl FuncType {
         })
     }
 
-    pub(crate) fn from_shared_type_index(engine: &Engine, index: VMSharedTypeIndex) -> FuncType {
-        let ty = RegisteredType::root(engine, index);
-        Self::from_registered_type(ty)
+    /// Get the type registered for `index`.
+    ///
+    /// Returns `None` if `index` does not name a registered type of this
+    /// shape, since indices may come from the untrusted GC heap.
+    pub(crate) fn from_shared_type_index(
+        engine: &Engine,
+        index: VMSharedTypeIndex,
+    ) -> Option<FuncType> {
+        let ty = RegisteredType::try_root(engine, index)?;
+        if !ty.is_func() {
+            return None;
+        }
+        Some(Self::from_registered_type(ty))
     }
 
     pub(crate) fn from_registered_type(registered_type: RegisteredType) -> Self {
@@ -2760,12 +2795,21 @@ impl ContType {
         self.type_index() == other.type_index()
     }
 
-    pub(crate) fn from_shared_type_index(engine: &Engine, index: VMSharedTypeIndex) -> ContType {
-        let ty = RegisteredType::root(engine, index);
-        assert!(ty.is_cont());
-        Self {
-            registered_type: ty,
+    /// Get the type registered for `index`.
+    ///
+    /// Returns `None` if `index` does not name a registered type of this
+    /// shape, since indices may come from the untrusted GC heap.
+    pub(crate) fn from_shared_type_index(
+        engine: &Engine,
+        index: VMSharedTypeIndex,
+    ) -> Option<ContType> {
+        let ty = RegisteredType::try_root(engine, index)?;
+        if !ty.is_cont() {
+            return None;
         }
+        Some(Self {
+            registered_type: ty,
+        })
     }
 }
 
@@ -2806,6 +2850,10 @@ impl ExnType {
     /// given signature, i.e., list of payload value types. This
     /// signature implies a tag type, and when instantiated at
     /// runtime, it must be associated with a tag of that type.
+    ///
+    /// # Panics
+    ///
+    /// Panics if any field type is not associated with the given engine.
     pub fn new(engine: &Engine, fields: impl IntoIterator<Item = ValType>) -> Result<ExnType> {
         let fields: TryVec<_> = fields.into_iter().try_collect()?;
 
@@ -2940,17 +2988,27 @@ impl ExnType {
         &self.registered_type
     }
 
-    pub(crate) fn from_shared_type_index(engine: &Engine, index: VMSharedTypeIndex) -> ExnType {
-        let ty = RegisteredType::root(engine, index);
-        assert!(ty.is_exn());
+    /// Get the type registered for `index`.
+    ///
+    /// Returns `None` if `index` does not name a registered type of this
+    /// shape, since indices may come from the untrusted GC heap.
+    #[cfg(feature = "gc")]
+    pub(crate) fn from_shared_type_index(
+        engine: &Engine,
+        index: VMSharedTypeIndex,
+    ) -> Option<ExnType> {
+        let ty = RegisteredType::try_root(engine, index)?;
+        if !ty.is_exn() {
+            return None;
+        }
         let func_ty = FuncType::from_shared_type_index(
             engine,
-            ty.unwrap_exn().func_ty.unwrap_engine_type_index(),
-        );
-        Self {
+            ty.unwrap_exn().func_ty.as_engine_type_index()?,
+        )?;
+        Some(Self {
             func_ty,
             registered_type: ty,
-        }
+        })
     }
 }
 
@@ -3041,7 +3099,8 @@ impl TagType {
     }
 
     pub(crate) fn from_wasmtime_tag(engine: &Engine, tag: &Tag) -> TagType {
-        let ty = FuncType::from_shared_type_index(engine, tag.signature.unwrap_engine_type_index());
+        let ty = FuncType::from_shared_type_index(engine, tag.signature.unwrap_engine_type_index())
+            .unwrap();
         TagType { ty }
     }
 
@@ -3073,7 +3132,16 @@ pub struct TableType {
 impl TableType {
     /// Creates a new table descriptor which will contain the specified
     /// `element` and have the `limits` applied to its length.
-    pub fn new(element: RefType, min: u32, max: Option<u32>) -> TableType {
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the minimum is greater than the maximum.
+    pub fn new(element: RefType, min: u32, max: Option<u32>) -> Result<TableType> {
+        if let Some(max) = max
+            && max < min
+        {
+            bail!("table's maximum size cannot be smaller than its minimum size");
+        }
         let ref_type = element.to_wasm_type();
 
         debug_assert!(
@@ -3086,21 +3154,30 @@ impl TableType {
             max: max.map(|x| u64::from(x)),
         };
 
-        TableType {
+        Ok(TableType {
             element,
             ty: Table {
                 idx_type: IndexType::I32,
                 limits,
                 ref_type,
             },
-        }
+        })
     }
 
     /// Crates a new descriptor for a 64-bit table.
     ///
     /// Note that 64-bit tables are part of the memory64 proposal for
     /// WebAssembly which is not standardized yet.
-    pub fn new64(element: RefType, min: u64, max: Option<u64>) -> TableType {
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the minimum is greater than the maximum.
+    pub fn new64(element: RefType, min: u64, max: Option<u64>) -> Result<TableType> {
+        if let Some(max) = max
+            && max < min
+        {
+            bail!("table's maximum size cannot be smaller than its minimum size");
+        }
         let ref_type = element.to_wasm_type();
 
         debug_assert!(
@@ -3108,14 +3185,14 @@ impl TableType {
             "should be canonicalized for runtime usage: {ref_type:?}"
         );
 
-        TableType {
+        Ok(TableType {
             element,
             ty: Table {
                 ref_type,
                 idx_type: IndexType::I64,
                 limits: Limits { min, max },
             },
-        }
+        })
     }
 
     /// Returns whether or not this table is a 64-bit table.
@@ -3374,17 +3451,16 @@ impl MemoryType {
     /// [`MemoryTypeBuilder`][crate::MemoryTypeBuilder] if you want a
     /// non-default page size.
     ///
-    /// # Panics
+    /// # Errors
     ///
-    /// Panics if the minimum is greater than the maximum or if the minimum or
-    /// maximum number of pages can result in a byte size that is not
-    /// addressable with a 32-bit integer.
-    pub fn new(minimum: u32, maximum: Option<u32>) -> MemoryType {
+    /// Returns an error if the minimum is greater than the maximum or if the
+    /// minimum or maximum number of pages can result in a byte size that is
+    /// not addressable with a 32-bit integer.
+    pub fn new(minimum: u32, maximum: Option<u32>) -> Result<MemoryType> {
         MemoryTypeBuilder::default()
             .min(minimum.into())
             .max(maximum.map(Into::into))
             .build()
-            .unwrap()
     }
 
     /// Creates a new descriptor for a 64-bit WebAssembly memory given the
@@ -3399,18 +3475,17 @@ impl MemoryType {
     /// proposal](https://github.com/WebAssembly/memory64) for WebAssembly which
     /// is not fully standardized yet.
     ///
-    /// # Panics
+    /// # Errors
     ///
-    /// Panics if the minimum is greater than the maximum or if the minimum or
-    /// maximum number of pages can result in a byte size that is not
-    /// addressable with a 64-bit integer.
-    pub fn new64(minimum: u64, maximum: Option<u64>) -> MemoryType {
+    /// Returns an error if the minimum is greater than the maximum or if the
+    /// minimum or maximum number of pages can result in a byte size that is
+    /// not addressable with a 64-bit integer.
+    pub fn new64(minimum: u64, maximum: Option<u64>) -> Result<MemoryType> {
         MemoryTypeBuilder::default()
             .memory64(true)
             .min(minimum)
             .max(maximum)
             .build()
-            .unwrap()
     }
 
     /// Creates a new descriptor for shared WebAssembly memory given the
@@ -3425,18 +3500,17 @@ impl MemoryType {
     /// proposal](https://github.com/WebAssembly/threads) for WebAssembly which
     /// is not fully standardized yet.
     ///
-    /// # Panics
+    /// # Errors
     ///
-    /// Panics if the minimum is greater than the maximum or if the minimum or
-    /// maximum number of pages can result in a byte size that is not
-    /// addressable with a 32-bit integer.
-    pub fn shared(minimum: u32, maximum: u32) -> MemoryType {
+    /// Returns an error if the minimum is greater than the maximum or if the
+    /// minimum or maximum number of pages can result in a byte size that is
+    /// not addressable with a 32-bit integer.
+    pub fn shared(minimum: u32, maximum: u32) -> Result<MemoryType> {
         MemoryTypeBuilder::default()
             .shared(true)
             .min(minimum.into())
             .max(Some(maximum.into()))
             .build()
-            .unwrap()
     }
 
     /// Creates a new [`MemoryTypeBuilder`] to configure all the various knobs

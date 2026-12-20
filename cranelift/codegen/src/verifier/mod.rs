@@ -72,13 +72,13 @@ use crate::ir::instructions::{CallInfo, InstructionFormat, ResolvedConstraint};
 use crate::ir::{self, ArgumentExtension, BlockArg, ExceptionTable};
 use crate::ir::{
     ArgumentPurpose, Block, Constant, DynamicStackSlot, FuncRef, Function, GlobalValue, Inst,
-    JumpTable, MemFlags, MemFlagsData, Opcode, SigRef, StackSlot, Type, Value, ValueDef, ValueList,
-    types,
+    JumpTable, MemFlags, MemFlagsData, Opcode, SigRef, StackLimit, StackSlot, Type, Value,
+    ValueDef, ValueList, types,
 };
 use crate::ir::{ExceptionTableItem, Signature};
 use crate::isa::{CallConv, TargetIsa};
 use crate::print_errors::pretty_verifier_error;
-use crate::settings::FlagsOrIsa;
+use crate::settings::{Flags, FlagsOrIsa, ProbestackStrategy};
 use crate::timing;
 use alloc::collections::BTreeSet;
 use alloc::string::{String, ToString};
@@ -304,6 +304,7 @@ struct Verifier<'a> {
     func: &'a Function,
     expected_cfg: ControlFlowGraph,
     expected_domtree: DominatorTree,
+    flags: &'a Flags,
     isa: Option<&'a dyn TargetIsa>,
 }
 
@@ -315,6 +316,7 @@ impl<'a> Verifier<'a> {
             func,
             expected_cfg,
             expected_domtree,
+            flags: fisa.flags,
             isa: fisa.isa,
         }
     }
@@ -725,6 +727,19 @@ impl<'a> Verifier<'a> {
             ExceptionHandlerAddress { block, imm, .. } => {
                 self.verify_block(inst, block, errors)?;
                 self.verify_try_call_handler_index(inst, block, imm.into(), errors)?;
+            }
+
+            IntAddTrap {
+                opcode: Opcode::InterruptPoll,
+                ..
+            } => {
+                if self.func.signature.call_conv != CallConv::Tail {
+                    return errors.fatal((
+                        inst,
+                        self.context(inst),
+                        "`interrupt_poll` requires the `tail` calling convention",
+                    ));
+                }
             }
 
             // Exhaustive list so we can't forget to add new formats
@@ -1714,21 +1729,65 @@ impl<'a> Verifier<'a> {
         errors: &mut VerifierErrors,
     ) -> VerifierStepResult {
         let signature = &self.func.dfg.signatures[sig_ref];
+        let caller = &self.func.signature;
         let cc = signature.call_conv;
-        if !cc.supports_tail_calls() {
+        if !cc.supports_matching_tail_calls() {
             errors.report((
                 inst,
                 self.context(inst),
                 format!("calling convention `{cc}` does not support tail calls"),
             ));
         }
-        if cc != self.func.signature.call_conv {
+
+        if cc != caller.call_conv {
             errors.report((
                 inst,
                 self.context(inst),
                 "callee's calling convention must match caller",
             ));
+        } else if !cc.supports_arbitrary_tail_calls() {
+            // Calling conventions other than `tail` can only tail call when
+            // the callee has exactly the same signature as the caller: the
+            // incoming argument area can then be reused as-is, with no need
+            // to grow or shrink it.
+            if signature.params != caller.params || signature.returns != caller.returns {
+                errors.report((
+                    inst,
+                    self.context(inst),
+                    format!(
+                        "calling convention `{cc}` only supports tail calls when the \
+                         callee's signature is identical to the caller's"
+                    ),
+                ));
+            } else if signature
+                .params
+                .iter()
+                .any(|p| matches!(p.purpose, ArgumentPurpose::StructArgument(_)))
+            {
+                errors.report((
+                    inst,
+                    self.context(inst),
+                    "tail calls with matching signatures cannot have struct arguments (`sarg`)",
+                ));
+            }
+
+            // The s390x backend only implements `return_call` for the
+            // `tail` calling convention, whose stack arguments live in a
+            // different place than the other conventions'.
+            if let Some(isa) = self.isa {
+                if matches!(
+                    isa.triple().architecture,
+                    target_lexicon::Architecture::S390x
+                ) {
+                    errors.report((
+                        inst,
+                        self.context(inst),
+                        format!("calling convention `{cc}` does not support tail calls on s390x"),
+                    ));
+                }
+            }
         }
+
         let types = signature.returns.iter().map(|param| param.value_type);
         self.typecheck_return_types(inst, types, errors, "results of callee must match caller")?;
         Ok(())
@@ -1854,6 +1913,16 @@ impl<'a> Verifier<'a> {
 
     fn immediate_constraints(&self, inst: Inst, errors: &mut VerifierErrors) -> VerifierStepResult {
         let inst_data = &self.func.dfg.insts[inst];
+
+        if let Some(flags) = inst_data.memflags_data(&self.func.dfg) {
+            if flags.volatile() && (flags.readonly() || flags.can_move()) {
+                return errors.fatal((
+                    inst,
+                    self.context(inst),
+                    "A `volatile` memory access cannot have the `readonly` or `can_move` MemFlag",
+                ));
+            }
+        }
 
         match *inst_data {
             ir::InstructionData::Store { flags, .. } => {
@@ -2085,6 +2154,19 @@ impl<'a> Verifier<'a> {
                     ))?;
                 }
             }
+            CallConv::Tail => {
+                if sig
+                    .params
+                    .iter()
+                    .any(|p| matches!(p.purpose, ArgumentPurpose::StructArgument(_)))
+                {
+                    errors.fatal((
+                        entity,
+                        "Signature with `tail` ABI cannot have struct arguments (`sarg`)"
+                            .to_string(),
+                    ))?;
+                }
+            }
             _ => {}
         }
         Ok(())
@@ -2178,6 +2260,32 @@ impl<'a> Verifier<'a> {
         Ok(())
     }
 
+    /// A `preserve_all` function must not clobber any register, but the
+    /// prologue's stack-limit check and outline stack probe run before any
+    /// registers are saved and need scratch registers (and, for the outline
+    /// probe, a call to a function with its own clobbers). Reject both.
+    fn verify_preserve_all_prologue(&self, errors: &mut VerifierErrors) -> VerifierStepResult {
+        if self.func.signature.call_conv != CallConv::PreserveAll {
+            return Ok(());
+        }
+        if self.func.stack_limit != StackLimit::None {
+            errors.fatal((
+                AnyEntity::Function,
+                "functions with the `preserve_all` ABI cannot have a `stack_limit`",
+            ))?;
+        }
+        if self.flags.enable_probestack()
+            && self.flags.probestack_strategy() == ProbestackStrategy::Outline
+        {
+            errors.fatal((
+                AnyEntity::Function,
+                "functions with the `preserve_all` ABI cannot use the outline stack probe \
+                 (`probestack_strategy=outline`)",
+            ))?;
+        }
+        Ok(())
+    }
+
     pub fn run(&self, errors: &mut VerifierErrors) -> VerifierStepResult {
         self.verify_global_values(errors)?;
         self.verify_alias_regions(errors)?;
@@ -2186,6 +2294,7 @@ impl<'a> Verifier<'a> {
         self.typecheck_function_signature(errors)?;
         self.verify_signatures(errors)?;
         self.verify_stack_limit(errors)?;
+        self.verify_preserve_all_prologue(errors)?;
 
         for block in self.func.layout.blocks() {
             if self.func.layout.first_inst(block).is_none() {

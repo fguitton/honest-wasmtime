@@ -11,23 +11,23 @@
 )
 
 ;; function u0:0(i64 vmctx, i64, i32) tail {
-;;     region0 = 112 ""
-;;     region1 = 162 ""
-;;     region2 = 61 ""
-;;     region3 = 202 ""
-;;     region4 = 179 ""
-;;     region5 = 225 ""
-;;     region6 = 157 ""
-;;     region7 = 119 ""
+;;     region0 = 123 ""
+;;     region1 = 206 ""
+;;     region2 = 85 ""
+;;     region3 = 17 ""
+;;     region4 = 99 ""
+;;     region5 = 112 ""
+;;     region6 = 12 ""
+;;     region7 = 233 ""
 ;;     sig0 = (i64 sext, i32 sext, i32 sext, i32 sext) -> i64 sext system_v
 ;;     sig1 = (i64 sext vmctx) system_v
 ;;
 ;; block0(v0: i64, v1: i64, v2: i32):
 ;;     v4 = get_frame_pointer.i64 
 ;;     v3 = load.i64 notrap aligned readonly can_move region0 v1+8
-;;     store notrap aligned region1 v4, v3+48
+;;     store notrap aligned region1 v4, v3+40
 ;;     v5 = get_return_address.i64 
-;;     store notrap aligned region2 v5, v3+56
+;;     store notrap aligned region2 v5, v3+48
 ;;     v6 = load.i32 notrap aligned region3 v0+32
 ;;     trapz v6, user26
 ;;     v9 = load.i64 notrap aligned readonly region4 v0+8
@@ -40,7 +40,7 @@
 ;;
 ;; block1 cold:
 ;;     v14 = load.i64 notrap aligned readonly can_move region6 v1+16
-;;     v15 = load.i64 notrap aligned readonly can_move region7 v14+328
+;;     v15 = load.i64 notrap aligned readonly can_move region7 v14+320
 ;;     call_indirect sig1, v15(v1)
 ;;     trap user1
 ;;

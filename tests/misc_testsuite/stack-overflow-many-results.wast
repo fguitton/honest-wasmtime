@@ -1,5 +1,4 @@
-;;! signals_based_traps = false
-;;! max_wasm_stack = 65536
+;;! flags = "-O signals-based-traps=n -W max-wasm-stack=65536"
 
 ;; Tests stack-overflow detection, with signals-based traps disabled, in a
 ;; function with enough results that Cranelift passes an implicit return-area

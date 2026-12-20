@@ -58,11 +58,11 @@
 )
 
 ;; function u0:0(i64 vmctx, i64, i32) -> i32 tail {
-;;     region0 = 112 ""
-;;     region1 = 90 ""
+;;     region0 = 123 ""
+;;     region1 = 25 ""
 ;;     gv0 = vmctx
 ;;     gv1 = load.i64 notrap aligned readonly can_move region0 gv0+8
-;;     gv2 = load.i64 notrap aligned region1 gv1+24
+;;     gv2 = load.i64 notrap aligned region1 gv1+16
 ;;     stack_limit = gv2
 ;;
 ;;                                 block0(v0: i64, v1: i64, v2: i32):
@@ -75,12 +75,12 @@
 ;; }
 ;;
 ;; function u1:0(i64 vmctx, i64) -> i32 tail {
-;;     region0 = 112 ""
-;;     region1 = 90 ""
-;;     region2 = 30 ""
+;;     region0 = 123 ""
+;;     region1 = 25 ""
+;;     region2 = 42 ""
 ;;     gv0 = vmctx
 ;;     gv1 = load.i64 notrap aligned readonly can_move region0 gv0+8
-;;     gv2 = load.i64 notrap aligned region1 gv1+24
+;;     gv2 = load.i64 notrap aligned region1 gv1+16
 ;;     sig0 = (i64 vmctx, i64, i32) -> i32 tail
 ;;     fn0 = colocated u2:0 sig0
 ;;     stack_limit = gv2
@@ -96,68 +96,47 @@
 ;; }
 ;;
 ;; function u2:0(i64 vmctx, i64, i32) -> i32 tail {
-;;     region0 = 112 ""
-;;     region1 = 90 ""
-;;     region2 = 183 ""
-;;     region3 = 39 ""
-;;     region4 = 30 ""
-;;     region5 = 0 ""
+;;     region0 = 123 ""
+;;     region1 = 25 ""
+;;     region2 = 57 ""
+;;     region3 = 209 ""
+;;     region4 = 42 ""
 ;;     gv0 = vmctx
 ;;     gv1 = load.i64 notrap aligned readonly can_move region0 gv0+8
-;;     gv2 = load.i64 notrap aligned region1 gv1+24
-;;     sig0 = (i64 vmctx, i64, i32) tail
+;;     gv2 = load.i64 notrap aligned region1 gv1+16
+;;     sig0 = (i64 vmctx, i64) tail
 ;;     sig1 = (i64 vmctx, i64, i32) -> i32 tail
 ;;     fn0 = colocated u0:0 sig1
 ;;     stack_limit = gv2
 ;;
 ;;                                 block0(v0: i64, v1: i64, v2: i32):
-;; @007b                               jump block4
+;; @008d                               jump block4
 ;;
 ;;                                 block6(v4: i64):
-;; @007b                               jump block3
+;; @008d                               jump block3
 ;;
 ;;                                 block4:
-;; @0082                               v6 = load.i64 notrap aligned readonly can_move region2 v0+136
-;; @0082                               v7 = load.i32 notrap aligned region3 v6
-;; @0086                               brif v7, block7, block8
-;;
-;;                                 block8:
-;; @008a                               v10 = load.i64 notrap aligned readonly can_move region5 v0+88
-;; @008a                               v9 = load.i64 notrap aligned readonly can_move region4 v0+104
-;; @0088                               v8 = iconst.i32 23
-;; @008a                               try_call_indirect v10(v9, v0, v8), sig0, block9, [ context v0, default: block6(exn0) ]  ; v8 = 23
-;;
-;;                                 block9:
-;; @008c                               trap user12
+;; @0094                               v6 = load.i64 notrap aligned readonly can_move region2 v0+168
+;; @0094                               v7 = load.i32 notrap aligned region3 v6
+;; @0098                               trapz v7, user26
+;; @0098                               jump block7
 ;;
 ;;                                 block7:
-;; @008e                               v11 = load.i64 notrap aligned readonly can_move region2 v0+112
-;; @008e                               v12 = load.i32 notrap aligned region3 v11
-;; @0075                               v3 = iconst.i32 0
-;; @0094                               store notrap aligned region3 v3, v11  ; v3 = 0
-;; @009a                               store notrap aligned region3 v12, v11
-;; @009c                               v16 = load.i64 notrap aligned readonly can_move region4 v0+72
-;; @009c                               try_call fn0(v16, v0, v2), sig1, block10(ret0), [ context v0, default: block6(exn0) ]
+;; @00a0                               v9 = load.i64 notrap aligned readonly can_move region4 v0+72
+;; @00a0                               try_call fn0(v9, v0, v2), sig1, block9(ret0), [ context v0, default: block6(exn0) ]
 ;;
-;;                                 block10(v17: i32):
-;;                                     v24 = iconst.i32 0
-;; @00a2                               store notrap aligned region3 v24, v6  ; v24 = 0
-;; @00a8                               store.i32 notrap aligned region3 v7, v6
-;; @00aa                               jump block5
+;;                                 block9(v10: i32):
+;; @00a6                               jump block5
 ;;
 ;;                                 block5:
-;; @00ab                               jump block2
+;; @00a7                               jump block2
 ;;
 ;;                                 block3:
-;;                                     v25 = load.i64 notrap aligned readonly can_move region5 v0+88
-;;                                     v26 = load.i64 notrap aligned readonly can_move region4 v0+104
-;; @00ae                               v21 = iconst.i32 49
-;; @00b0                               call_indirect sig0, v25(v26, v0, v21)  ; v21 = 49
-;; @00b2                               trap user12
+;; @00aa                               trap user52
 ;;
 ;;                                 block2:
-;; @00b4                               jump block1
+;; @00ae                               jump block1
 ;;
 ;;                                 block1:
-;; @00b4                               return v17
+;; @00ae                               return v10
 ;; }

@@ -2,11 +2,29 @@
 
 ;; Any `extern` definitions here are generally implemented in `src/opts.rs`.
 
+;;;;; constants ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+;; Insert an all-zero constant whose size matches `ty` into the constant pool.
+(decl zero_constant (Type) Constant)
+(extern constructor zero_constant zero_constant)
+
 ;;;;; eclass and enode access ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 
 ;; Extract any node(s) for the given eclass ID.
+;;
+;; The `Type` is the instruction's *controlling* type (not necessarily its
+;; result type).
 (decl multi inst_data_value (Type InstructionData) Value)
 (extern extractor inst_data_value inst_data_value_etor)
+
+;; Bind the type of a `Value` while also matching it against a sub-pattern,
+;; mirroring `has_type` in the lowering prelude. Use this when a rule needs
+;; the *result* type of an instruction differs from its controlling type.
+(spec (has_type ty arg)
+      (provide (= result arg)
+               (= (:bits ty) (widthof arg)) (= (:lanes ty) (lanesof arg))))
+(decl has_type (Type Value) Value)
+(extractor (has_type ty val) (and (value_type ty) val))
 
 ;; An extractor from an `Inst` to its `InstructionData`.
 (decl inst_data (InstructionData) Inst)
@@ -21,7 +39,8 @@
 (extern extractor inst_data_value_tupled inst_data_value_tupled_etor)
 
 ;; Construct a pure node, returning a new (or deduplicated
-;; already-existing) eclass ID.
+;; already-existing) eclass ID. The `Type` is the instruction's controlling
+;; type; see `inst_data_value`.
 (decl make_inst (Type InstructionData) Value)
 (extern constructor make_inst make_inst_ctor)
 
@@ -45,6 +64,15 @@
 ;; Get the destination block of a block call.
 (decl pure block_call_block (BlockCall) Block)
 (extern constructor block_call_block block_call_block)
+
+;; The verifier does not model what a `FuncRef` contains.
+(model FuncRef (type !))
+
+;; Matches a reference to a function in the same compilation unit
+;; (`colocated`), whose address is computed relative to the program counter.
+(spec (colocated_func_ref func_ref) (provide (= result func_ref)))
+(decl colocated_func_ref (FuncRef) FuncRef)
+(extern extractor colocated_func_ref colocated_func_ref)
 
 ;; If `block` is a "just trap" block (its terminator is an unconditional `trap`
 ;; and all of its other instructions are pure) return the trap code of that
@@ -121,7 +149,13 @@
         ;; Neither instruction may define any results, and if the instruction
         ;; being replaced is a block terminator then `second` must also be a
         ;; block terminator.
-        (ReplaceWithTwo (first Inst) (second Inst))))
+        (ReplaceWithTwo (first Inst) (second Inst))
+
+        ;; Terminate here. No result of this instruction is available on exit.
+        (TerminateWithTrap (code TrapCode))
+
+        ;; Remove a dead store.
+        (RemoveDeadStore (dead Inst) (overwriter Inst))))
 
 (decl pure inst_to_skeleton_inst_simplification (Inst) SkeletonInstSimplification)
 (rule (inst_to_skeleton_inst_simplification inst)
@@ -195,8 +229,9 @@
     (if-let c_reextended (i64_sextend_u64 ty c_masked))
     (if-let true (i64_eq c c_reextended))
     (iconst ty (imm64 c_masked)))
-(rule 1 (iconst_s $I128 c) (sextend $I128 (iconst_s $I64 c)))
+(rule iconst_s_i128 1 (iconst_s $I128 c) (sextend $I128 (iconst_s $I64 c)))
 (rule 2 (iconst_s (ty_vec128 ty) c) (splat ty (iconst_s (lane_type ty) c)))
+(attr rule iconst_s_i128 (tag i128))
 
 ;; Same as `iconst_s`, but used for zero-extending constant values.
 ;;
@@ -211,8 +246,9 @@
 (rule 0 (iconst_u (ty_int (fits_in_64 ty)) c)
     (if-let true (u64_lt_eq c (ty_umax ty)))
     (iconst ty (imm64 c)))
-(rule 1 (iconst_u $I128 c) (uextend $I128 (iconst_u $I64 c)))
+(rule iconst_u_i128 1 (iconst_u $I128 c) (uextend $I128 (iconst_u $I64 c)))
 (rule 2 (iconst_u (ty_vec128 ty) c) (splat ty (iconst_u (lane_type ty) c)))
+(attr rule iconst_u_i128 (tag i128))
 
 ;; These take `Value`, rather than going through `inst_data_value_tupled`,
 ;; because most of the time they want to return the original `Value`, and it
@@ -232,13 +268,15 @@
 (decl uextend_maybe (Type Value) Value)
 (extractor (uextend_maybe ty val) (uextend_maybe_etor ty val))
 (rule 0 (uextend_maybe ty val) (uextend ty val))
-(rule 1 (uextend_maybe ty val@(value_type ty)) val)
+(attr rule uextend_maybe_same_type (veri priority))
+(rule uextend_maybe_same_type 1 (uextend_maybe ty val@(value_type ty)) val)
 
 ;; Same as `uextend_maybe` above, just for `sextend`.
 (decl sextend_maybe (Type Value) Value)
 (extractor (sextend_maybe ty val) (sextend_maybe_etor ty val))
 (rule 0 (sextend_maybe ty val) (sextend ty val))
-(rule 1 (sextend_maybe ty val@(value_type ty)) val)
+(attr rule sextend_maybe_same_type (veri priority))
+(rule sextend_maybe_same_type 1 (sextend_maybe ty val@(value_type ty)) val)
 
 ;;;;;; Helper CLIF Extractors ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 
@@ -627,3 +665,7 @@
         (isub $I64 numerator tt)))
 (rule (apply_div_const_magic_s64_finish (Opcode.Sdiv) _numerator _divisor qf)
       qf)
+
+(model Inst (type (bv)))
+(model ValueArray2 (type (bv)))
+(model ValueArray3 (type (bv)))

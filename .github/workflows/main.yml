@@ -40,10 +40,10 @@ jobs:
     name: Rustfmt
     runs-on: ubuntu-latest
     steps:
-    - uses: actions/checkout@v6
+    - uses: actions/checkout@v7.0.1
       with:
         submodules: true
-    - uses: ./.github/actions/install-rust
+    - uses: $/.github/actions/install-rust
     - run: rustup component add rustfmt
     - run: cargo fmt --all -- --check
 
@@ -53,7 +53,7 @@ jobs:
     name: Check JS
     runs-on: ubuntu-latest
     steps:
-    - uses: actions/checkout@v6
+    - uses: actions/checkout@v7.0.1
     - run: npm install
       working-directory: ./crates/explorer
     - run: npm run lint
@@ -66,16 +66,16 @@ jobs:
   # Note that `wasmtime-platform.h` is excluded here as it's auto-generated.
   clangformat:
     name: Clang format
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     steps:
-    - uses: actions/checkout@v6
+    - uses: actions/checkout@v7.0.1
       with:
         submodules: true
     - run: |
         git ls-files '*.h' '*.c' '*.cpp' '*.hh' '*.cc' | \
           grep -v wasmtime-platform.h | \
           grep -v wasm.h | \
-          xargs clang-format-18 --dry-run --Werror --verbose
+          xargs clang-format-22 --dry-run --Werror --verbose
     # Make sure our `clangformat.sh` helper script keeps running and stays
     # in-sync with the previous check.
     - run: crates/c-api/clangformat.sh
@@ -89,11 +89,11 @@ jobs:
     if: needs.determine.outputs.audit
     runs-on: ubuntu-latest
     steps:
-    - uses: actions/checkout@v6
+    - uses: actions/checkout@v7.0.1
       with:
         submodules: true
-    - uses: ./.github/actions/install-rust
-    - uses: ./.github/actions/cargo-install
+    - uses: $/.github/actions/install-rust
+    - uses: $/.github/actions/cargo-install
       with:
         crate: cargo-deny
         version: 0.18.2
@@ -115,21 +115,31 @@ jobs:
     outputs:
       outcome: ${{ steps.vet.outcome }}
     steps:
-    - uses: actions/checkout@v6
+    - uses: actions/checkout@v7.0.1
       with:
         submodules: true
-    - uses: ./.github/actions/install-rust
-    - uses: ./.github/actions/cargo-install
+    - uses: $/.github/actions/install-rust
+    - uses: $/.github/actions/cargo-install
       with:
         crate: cargo-vet
         version: 0.10.2
     - id: vet
-      run: cargo vet --locked
+      run: |
+        for attempt in 1 2 3 4 5; do
+          [ "$attempt" = "5" ] && exit 1
+          cargo vet --locked && break
+          sleep 5
+        done
       continue-on-error: ${{ github.event_name == 'pull_request' }}
 
     # Double-check that if versions are bumped that `cargo vet` still works.
     # This is intended to weed out mistakes such as #9115 from happening again.
-    - run: rustc scripts/publish.rs && ./publish bump-patch && cargo vet
+    - run: |
+        for attempt in 1 2 3 4 5; do
+          [ "$attempt" = "5" ] && exit 1
+          cargo run -p wasmtime-publish bump-patch && cargo vet && break
+          sleep 5
+        done
       name: Ensure `cargo vet` works if versions are bumped
 
   cargo_vet_failure_for_prs:
@@ -179,8 +189,9 @@ jobs:
       run-dwarf: ${{ steps.calculate.outputs.run-dwarf }}
       platform-checks: ${{ steps.calculate.outputs.platform-checks }}
       test-gc-zeal: ${{ steps.calculate.outputs.test-gc-zeal }}
+      run-isle-veri: ${{ steps.calculate.outputs.run-isle-veri }}
     steps:
-    - uses: actions/checkout@v6
+    - uses: actions/checkout@v7.0.1
     - id: calculate
       env:
         GH_TOKEN: ${{ github.token }}
@@ -235,6 +246,15 @@ jobs:
           if grep -q gc names.log; then
             echo test-gc-zeal=true >> $GITHUB_OUTPUT
           fi
+          # Run the ISLE verifier for PRs that touch the ISLE toolchain
+          # (cranelift/isle) or any ISLE source file (*.isle); `prtest:full`
+          # is handled by run_full below.
+          if grep -q cranelift/isle names.log; then
+            echo run-isle-veri=true >> $GITHUB_OUTPUT
+          fi
+          if grep -qE '\.isle$' names.log; then
+            echo run-isle-veri=true >> $GITHUB_OUTPUT
+          fi
         fi
         matrix="$(node ./ci/build-test-matrix.js ./commits.log ./names.log $run_full)"
         echo "test-matrix={\"include\":$(echo $matrix)}" >> $GITHUB_OUTPUT
@@ -253,6 +273,7 @@ jobs:
             echo preview1-adapter=true >> $GITHUB_OUTPUT
             echo run-dwarf=true >> $GITHUB_OUTPUT
             echo platform-checks=true >> $GITHUB_OUTPUT
+            echo run-isle-veri=true >> $GITHUB_OUTPUT
         fi
 
   # Build all documentation of Wasmtime, including the C API documentation,
@@ -264,13 +285,13 @@ jobs:
     name: Doc build
     runs-on: ubuntu-latest
     env:
-      RUSTDOCFLAGS: -Dwarnings --cfg docsrs
+      RUSTDOCFLAGS: --cfg docsrs
       OPENVINO_SKIP_LINKING: 1
     steps:
-    - uses: actions/checkout@v6
+    - uses: actions/checkout@v7.0.1
       with:
         submodules: true
-    - uses: ./.github/actions/install-rust
+    - uses: $/.github/actions/install-rust
       with:
         toolchain: wasmtime-ci-pinned-nightly
 
@@ -284,11 +305,11 @@ jobs:
     - run: cmake --build target/c-api --target doc
 
     # install mdbook, build the docs, and test the docs
-    - uses: ./.github/actions/cargo-install
+    - uses: $/.github/actions/cargo-install
       with:
         crate: mdbook
         version: 0.4.37
-    - uses: ./.github/actions/cargo-install
+    - uses: $/.github/actions/cargo-install
       with:
         crate: mdbook-langtabs
         version: 0.1.1
@@ -301,10 +322,9 @@ jobs:
         cargo doc --no-deps --workspace \
           --exclude wasmtime-cli \
           --exclude test-programs \
+          --exclude test-programs-artifacts \
           --exclude cranelift-codegen-meta \
           --exclude wasmtime-wasi-nn \
-          --exclude wasmtime-fuzzing \
-          --exclude wasm-spec-interpreter \
           --exclude calculator \
           --all-features
     - run: cargo doc --package cranelift-codegen-meta --document-private-items
@@ -316,7 +336,7 @@ jobs:
         mv crates/c-api/html gh-pages/c-api
         mv target/doc gh-pages/api
         tar czf gh-pages.tar.gz gh-pages
-    - uses: actions/upload-artifact@v6
+    - uses: actions/upload-artifact@v7.0.2
       with:
         name: gh-pages
         path: gh-pages.tar.gz
@@ -370,7 +390,11 @@ jobs:
               -p wasmtime --no-default-features --features runtime,stack-switching
               -p wasmtime --no-default-features --features debug
               -p wasmtime --no-default-features --features debug,gc
+              -p wasmtime --no-default-features --features rr
+              -p wasmtime --no-default-features --features runtime,rr
+              -p wasmtime --no-default-features --features cranelift,rr
               -p wasmtime --no-default-features --features runtime,cache
+              -p wasmtime --no-default-features --features runtime,pooling-allocator,custom-virtual-memory --target wasm32-wasip1
               -p wasmtime --features incremental-cache
               -p wasmtime --features profile-pulley
               -p wasmtime --all-features
@@ -400,12 +424,17 @@ jobs:
           - name: cranelift-codegen
             checks: |
               -p cranelift-codegen --benches
-              -p cranelift-codegen --no-default-features --features std,unwind,pulley
+              -p cranelift-codegen --no-default-features --features std,unwind,all-arch
+              -p cranelift-codegen --no-default-features --features all-arch
 
           - name: cranelift-entity
             checks: |
               -p cranelift-entity --no-default-features
               -p cranelift-entity --no-default-features --features enable-serde
+
+          - name: cranelift-module
+            checks: |
+              -p cranelift-module --no-default-features
 
           - name: wasmtime-bench-api
             checks: |
@@ -417,6 +446,7 @@ jobs:
               -p wasmtime-c-api --no-default-features --features wat
               -p wasmtime-c-api --no-default-features --features wasi
               -p wasmtime-c-api --no-default-features --features gc
+              -p wasmtime-c-api --no-default-features --features component-model
 
           - name: wasmtime-wasi-http
             checks: |
@@ -462,10 +492,10 @@ jobs:
               -p wasmtime-cli-flags --no-default-features --all-features
     runs-on: ubuntu-latest
     steps:
-    - uses: actions/checkout@v6
+    - uses: actions/checkout@v7.0.1
       with:
         submodules: true
-    - uses: ./.github/actions/install-rust
+    - uses: $/.github/actions/install-rust
 
     # Run the check.
     - run: |
@@ -481,10 +511,10 @@ jobs:
     needs: determine
     if: needs.determine.outputs.run-full
     steps:
-    - uses: actions/checkout@v6
+    - uses: actions/checkout@v7.0.1
       with:
         submodules: true
-    - uses: ./.github/actions/install-rust
+    - uses: $/.github/actions/install-rust
     - run: cargo test -p wasmtime-internal-fiber --no-default-features
     - run: cargo test -p cranelift-tools --test logged-filetests
 
@@ -495,10 +525,10 @@ jobs:
     env:
       CARGO_NDK_VERSION: 2.12.2
     steps:
-    - uses: actions/checkout@v6
+    - uses: actions/checkout@v7.0.1
       with:
         submodules: true
-    - uses: ./.github/actions/install-rust
+    - uses: $/.github/actions/install-rust
 
     - run: rustup component add clippy
     - run: cargo clippy --workspace --all-targets --features p3,component-model-async
@@ -512,10 +542,10 @@ jobs:
     name: MSRV check
     runs-on: ubuntu-latest
     steps:
-    - uses: actions/checkout@v6
+    - uses: actions/checkout@v7.0.1
       with:
         submodules: true
-    - uses: ./.github/actions/install-rust
+    - uses: $/.github/actions/install-rust
       with:
         toolchain: msrv
     - run: |
@@ -527,10 +557,9 @@ jobs:
         # so MSRV doesn't apply.
         cargo check --workspace --all-targets --all-features --locked \
           --exclude test-programs \
+          --exclude test-programs-artifacts \
           --exclude wasmtime-wasi-nn \
           --exclude wasmtime-wasi-tls \
-          --exclude wasmtime-fuzzing \
-          --exclude wasm-spec-interpreter \
           --exclude cranelift-isle-veri \
           --exclude calculator \
           --exclude wasi-preview1-component-adapter
@@ -544,10 +573,10 @@ jobs:
     env:
       CARGO_NDK_VERSION: 2.12.2
     steps:
-    - uses: actions/checkout@v6
+    - uses: actions/checkout@v7.0.1
       with:
         submodules: true
-    - uses: ./.github/actions/install-rust
+    - uses: $/.github/actions/install-rust
 
     # Check that wasmtime compiles with panic=abort since there's some `#[cfg]`
     # for specifically panic=abort there.
@@ -595,6 +624,11 @@ jobs:
         - target: x86_64-unknown-freebsd
           os: ubuntu-latest
           test: cargo check
+        # Use `cross` for NetBSD to have a C compiler available.
+        - target: x86_64-unknown-netbsd
+          os: ubuntu-latest
+          cross: true
+          test: cross check
         - target: aarch64-pc-windows-msvc
           os: windows-latest
           test: cargo check
@@ -615,7 +649,7 @@ jobs:
             cargo check -p wasmtime --no-default-features --features runtime,gc,component-model-async,pulley,debug,debug-builtins,demangle,anyhow &&
             cargo check -p cranelift-control --no-default-features &&
             cargo check -p cranelift-assembler-x64 --lib &&
-            cargo check -p cranelift-codegen --no-default-features --features x86,arm64,riscv64 &&
+            cargo check -p cranelift-codegen --no-default-features --features all-arch &&
             cargo check -p cranelift-frontend --no-default-features &&
             cargo check -p pulley-interpreter --features encode,decode,disas,interp &&
             cargo check -p wasmtime-wasi-io --no-default-features
@@ -624,6 +658,8 @@ jobs:
           os: ubuntu-latest
           cross: true
           test: cross build
+          env:
+            RUSTFLAGS: -Alinker-messages
         - target: wasm32-wasip1
           os: ubuntu-latest
           test: cargo build --no-default-features --features compile,cranelift,all-arch
@@ -657,17 +693,17 @@ jobs:
             CARGO_TARGET_LOONGARCH64_UNKNOWN_LINUX_GNU_LINKER: loongarch64-linux-gnu-gcc-14
     env: ${{ matrix.env || fromJSON('{}') }}
     steps:
-    - uses: actions/checkout@v6
+    - uses: actions/checkout@v7.0.1
       with:
         submodules: true
-    - uses: ./.github/actions/install-rust
+    - uses: $/.github/actions/install-rust
     - run: rustup target add ${{ matrix.target }}
     - name: Install cross
       run: |
         curl -L --proto '=https' --tlsv1.2 -sSf https://raw.githubusercontent.com/cargo-bins/cargo-binstall/main/install-from-binstall-release.sh | bash
         cargo binstall --no-confirm cross
       if: ${{ matrix.cross }}
-    - uses: ./.github/actions/apt-get-install
+    - uses: $/.github/actions/apt-get-install
       if: ${{ matrix.apt_packages }}
       with:
         packages: ${{ matrix.apt_packages }}
@@ -680,12 +716,12 @@ jobs:
     needs: determine
     if: needs.determine.outputs.test-nightly
     name: Nightly tests
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
-    - uses: actions/checkout@v6
+    - uses: actions/checkout@v7.0.1
       with:
         submodules: true
-    - uses: ./.github/actions/install-rust
+    - uses: $/.github/actions/install-rust
       with:
         # This is pinned to match the version of Rust used on OSS-Fuzz to build
         # Wasmtime. Do not change this `toolchain` version.
@@ -707,6 +743,12 @@ jobs:
       env:
         RUSTFLAGS: "--cfg arc_try_new"
 
+    # Check the x64 assembler against the Intel XED disassembler, which knows
+    # about newer encodings that the bundled Capstone cannot decode. This is
+    # opt-in via `fuzz-xed` because XED is built from source; the C compiler and
+    # Python that requires are already present on this runner.
+    - run: cargo test -p cranelift-assembler-x64 --features fuzz-xed
+
     # Smoke test the coverage script.
     - run: rustup target add wasm32-unknown-unknown
     - run: rustup component add llvm-tools
@@ -715,17 +757,11 @@ jobs:
     - run: test -f report/index.html
 
     # Ensure that fuzzers still build.
-    #
-    # Install the OCaml packages necessary for fuzz targets that use the
-    # `wasm-spec-interpreter`.
-    - uses: ./.github/actions/cargo-install
+    - uses: $/.github/actions/cargo-install
       with:
         crate: cargo-fuzz
-        version: 0.13.1
-    - uses: ./.github/actions/apt-get-install
-      with:
-        packages: ocaml-nox ocamlbuild ocaml-findlib libzarith-ocaml-dev
-    - run: cargo fuzz check --dev
+        version: 0.13.2
+    - run: cargo fuzz check --dev --features fuzz-xed
     - run: cargo fuzz check --dev --fuzz-dir ./cranelift/isle/fuzz
     - run: cargo fuzz check --dev --fuzz-dir ./crates/environ/fuzz --features component-model
     - run: cargo fuzz check --dev --fuzz-dir ./cranelift/assembler-x64/fuzz
@@ -738,10 +774,10 @@ jobs:
     name: GC Zeal Tests
     runs-on: ubuntu-latest
     steps:
-    - uses: actions/checkout@v6
+    - uses: actions/checkout@v7.0.1
       with:
         submodules: true
-    - uses: ./.github/actions/install-rust
+    - uses: $/.github/actions/install-rust
     - name: Run GC tests with cfg(gc_zeal) enabled
       env:
         WASMTIME_TEST_GC_KEYWORDS: "gc drc any eq struct array i31 extern exn ref rec"
@@ -770,7 +806,7 @@ jobs:
           # linking, and this is intended to be the "main set of tests".
           #
           # Run this on windows/mac/linux
-          - os: ubuntu-24.04
+          - os: ubuntu-26.04
             # Only run the "plugins" example on Linux
             flags: -DBUILD_SHARED_LIBS=ON -DBUILD_TESTS=ON -DBUILD_RUST_EXAMPLES=ON -DBUILD_RUST_PLUGINS_EXAMPLE=ON
             name: Linux
@@ -787,25 +823,25 @@ jobs:
           # This tests using static linking for examples but skips building the
           # Rust examples as well as C/C++ tests. Intended to be a faster build
           # which mostly just tests static linking.
-          - os: ubuntu-24.04
+          - os: ubuntu-26.04
             flags: -DBUILD_SHARED_LIBS=OFF -DBUILD_RUST_EXAMPLES=OFF
             name: Linux (static linking)
 
           # Run tests with ASAN for leak checking primarily.
-          - os: ubuntu-24.04
+          - os: ubuntu-26.04
             flags: -DCMAKE_C_FLAGS=-fsanitize=address -DCMAKE_CXX_FLAGS=-fsanitize=address -DBUILD_SHARED_LIBS=ON -DBUILD_TESTS=ON
             name: Linux (ASAN)
     steps:
-    - uses: actions/checkout@v6
+    - uses: actions/checkout@v7.0.1
       with:
         submodules: true
-    - uses: ./.github/actions/install-rust
+    - uses: $/.github/actions/install-rust
     - run: rustup target add wasm32-wasip2
 
-    - uses: ./.github/actions/install-plugins-prerequisites
+    - uses: $/.github/actions/install-plugins-prerequisites
       if: runner.os == 'Linux'
 
-    - uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756
+    - uses: ilammy/msvc-dev-cmd@v1.13.0
     # An ode to MinGW: man you're a pain to work around sometimes
     - run: rm /usr/bin/link
       if: runner.os == 'Windows'
@@ -826,17 +862,15 @@ jobs:
     needs: determine
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
-    env:
-      QEMU_BUILD_VERSION: 10.0.3
-      SDE_BUILD_VERSION: 9.58.0-2025-06-16
+    env: ${{ matrix.env || fromJSON('{}') }}
     strategy:
       fail-fast: ${{ github.event_name != 'pull_request' }}
       matrix: ${{ fromJson(needs.determine.outputs.test-matrix) }}
     steps:
-    - uses: actions/checkout@v6
+    - uses: actions/checkout@v7.0.1
       with:
         submodules: true
-    - uses: ./.github/actions/install-rust
+    - uses: $/.github/actions/install-rust
       with:
         toolchain: ${{ matrix.rust }}
 
@@ -850,13 +884,18 @@ jobs:
       if: matrix.target == 'x86_64-pc-windows-gnu'
 
     # Update binutils if MinGW due to https://github.com/rust-lang/rust/issues/112368
-    - run: C:/msys64/usr/bin/pacman.exe -S --needed mingw-w64-x86_64-gcc --noconfirm
+    - run: |
+        for attempt in 1 2 3 4 5; do
+          [ "$attempt" = "5" ] && exit 1
+          C:/msys64/usr/bin/pacman.exe -S --needed mingw-w64-x86_64-gcc --noconfirm && break
+          sleep 5
+        done
       if: matrix.target == 'x86_64-pc-windows-gnu'
     - shell: pwsh
       run: echo "C:\msys64\mingw64\bin" >> $Env:GITHUB_PATH
       if: matrix.target == 'x86_64-pc-windows-gnu'
 
-    - uses: ./.github/actions/apt-get-install
+    - uses: $/.github/actions/apt-get-install
       name: Install cross-compilation tools
       if: matrix.gcc_package != ''
       with:
@@ -870,13 +909,13 @@ jobs:
         echo CARGO_TARGET_${upcase}_LINKER=${{ matrix.gcc }} >> $GITHUB_ENV
       if: matrix.gcc != ''
 
-    - uses: actions/cache@v5
+    - uses: actions/cache@v6.1.0
       with:
         path: ${{ runner.tool_cache }}/qemu
         key: qemu-${{ matrix.target }}-${{ env.QEMU_BUILD_VERSION }}-patchcpuinfo
       if: matrix.qemu != ''
 
-    - uses: actions/cache@v5
+    - uses: actions/cache@v6.1.0
       with:
         path: ${{ runner.tool_cache }}/sde
         key: sde-${{ env.SDE_BUILD_VERSION }}
@@ -888,14 +927,6 @@ jobs:
 
         upcase=$(echo ${{ matrix.target }} | awk '{ print toupper($0) }' | sed 's/-/_/g')
         echo CARGO_TARGET_${upcase}_RUNNER=${{ runner.tool_cache }}/qemu/bin/${{ matrix.qemu }} >> $GITHUB_ENV
-
-        # QEMU emulation is not always the speediest, so total testing time
-        # goes down if we build the libs in release mode when running tests.
-        echo CARGO_PROFILE_DEV_OPT_LEVEL=2 >> $GITHUB_ENV
-
-        # See comments in the source for why we enable this during QEMU
-        # emulation.
-        echo WASMTIME_TEST_NO_HOG_MEMORY=1 >> $GITHUB_ENV
 
         # See if qemu is already in the cache
         if [ -f ${{ runner.tool_cache }}/qemu/built ]; then
@@ -925,18 +956,6 @@ jobs:
         # Set up SDE as runner for x86_64 targets
         echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER=${{ runner.tool_cache }}/sde/sde64 -future --" >> $GITHUB_ENV
 
-        # SDE emulation is very slow, so use release mode for better performance
-        echo CARGO_PROFILE_DEV_OPT_LEVEL=2 >> $GITHUB_ENV
-
-        # Enable environment variable to indicate SDE is being used
-        echo WASMTIME_TEST_SDE=1 >> $GITHUB_ENV
-
-        # Generic variable for skipping tests that are problematic under SDE (performance, compatibility, etc.)
-        echo WASMTIME_TEST_NO_SDE=1 >> $GITHUB_ENV
-
-        # Similar to QEMU, reduce memory usage during SDE emulation
-        echo WASMTIME_TEST_NO_HOG_MEMORY=1 >> $GITHUB_ENV
-
         # See if SDE is already in the cache
         if [ -f ${{ runner.tool_cache }}/sde/sde64 ]; then
           exit 0
@@ -951,14 +970,6 @@ jobs:
 
         chmod +x ${{ runner.tool_cache }}/sde/sde64
       if: matrix.sde != ''
-
-    - name: Configure ASAN
-      run: |
-        echo CARGO_PROFILE_DEV_OPT_LEVEL=2 >> $GITHUB_ENV
-        echo CARGO_PROFILE_TEST_OPT_LEVEL=2 >> $GITHUB_ENV
-        echo RUSTFLAGS=-Zsanitizer=address >> $GITHUB_ENV
-        echo RUSTDOCFLAGS="-Zsanitizer=address -Copt-level=2 -Ccodegen-units=16" >> $GITHUB_ENV
-      if: ${{ contains(matrix.name, 'ASAN') }}
 
     # Record some CPU details; this is helpful information if tests fail due
     # to CPU-specific features.
@@ -1004,45 +1015,6 @@ jobs:
     - run: python3 ./ci/run-tests.py --locked ${{ matrix.bucket }}
       if: runner.os != 'Windows'
 
-  # Test `wasmtime-wasi-nn` in its own job, as not all of its backends are
-  # compatible with all targets, and each must be tested separately anyways.
-  test_wasi_nn:
-    strategy:
-      matrix:
-        feature: ["openvino", "onnx-download"]
-        os: ["ubuntu-24.04", "windows-2025"]
-        include:
-          - os: windows-2025
-            feature: winml
-    name: Test wasi-nn (${{ matrix.feature }}, ${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    needs: determine
-    if: needs.determine.outputs.run-full
-    steps:
-    - uses: actions/checkout@v6
-      with:
-        submodules: true
-    - uses: ./.github/actions/install-rust
-
-    # Install OpenVINO
-    - uses: abrown/install-openvino-action@v10
-      if: runner.arch == 'X64'
-
-    # Install WinML for testing wasi-nn WinML backend. WinML is only available
-    # on Windows clients and Windows Server with desktop experience enabled.
-    # GitHub Actions Window Server image doesn't have desktop experience
-    # enabled, so we download the standalone library from ONNX Runtime project.
-    - uses: nuget/setup-nuget@v2
-      if: (runner.os == 'Windows') && (matrix.feature == 'winml')
-    - run: nuget install Microsoft.AI.MachineLearning
-      if: (runner.os == 'Windows') && (matrix.feature == 'winml')
-
-    # Install Rust targets.
-    - run: rustup target add wasm32-wasip1 wasm32-wasip2
-
-    # Run the tests!
-    - run: cargo test -p wasmtime-wasi-nn --features ${{ matrix.feature }}
-
   # Test `wasmtime-wasi-tls` in its own job, as not all of its providers are
   # compatible with all targets. The primary culprit is the OpenSSL dependency,
   # which is not easily available on all platforms.
@@ -1061,10 +1033,10 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
     steps:
-    - uses: actions/checkout@v6
+    - uses: actions/checkout@v7.0.1
       with:
         submodules: true
-    - uses: ./.github/actions/install-rust
+    - uses: $/.github/actions/install-rust
     - name: Configure OpenSSL (Windows)
       if: runner.os == 'Windows'
       shell: pwsh
@@ -1079,42 +1051,24 @@ jobs:
         "OPENSSL_LIB_DIR=$opensslLibDir" | Out-File -FilePath $env:GITHUB_ENV -Append
     - run: cargo test -p wasmtime-wasi-tls --all-features
 
-  # Test the `wasmtime-fuzzing` crate. Split out from the main tests because
-  # `--all-features` brings in OCaml, which is a pain to get setup for all
-  # targets.
-  test_fuzzing:
-    needs: determine
-    if: needs.determine.outputs.run-full
-    name: Test wasmtime-fuzzing
-    runs-on: 'ubuntu-latest'
-    steps:
-    - uses: actions/checkout@v6
-      with:
-        submodules: true
-    - uses: ./.github/actions/install-rust
-
-    # Run the tests
-    - run: |
-        cargo test -p wasmtime-fuzzing -p wasm-spec-interpreter
-
   # Test debug (DWARF) related functionality.
   test_debug_dwarf:
     needs: determine
     if: needs.determine.outputs.run-dwarf
     name: Test DWARF debugging
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     steps:
-    - uses: actions/checkout@v6
+    - uses: actions/checkout@v7.0.1
       with:
         submodules: true
-    - uses: ./.github/actions/install-rust
+    - uses: $/.github/actions/install-rust
     - run: |
         rustup target add wasm32-wasip2 wasm32-wasip1 wasm32-unknown-unknown
         cd /tmp
         curl --retry 5 --retry-all-errors -OL https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-30/wasi-sdk-30.0-x86_64-linux.tar.gz
         tar -xzf wasi-sdk-30.0-x86_64-linux.tar.gz
         mv wasi-sdk-30.0-x86_64-linux wasi-sdk
-    - uses: ./.github/actions/apt-get-install
+    - uses: $/.github/actions/apt-get-install
       with:
         packages: gdb lldb-18 llvm
     - run: |
@@ -1133,12 +1087,12 @@ jobs:
     needs: determine
     if: needs.determine.outputs.run-dwarf
     name: Test guest debugging
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     steps:
-    - uses: actions/checkout@v6
+    - uses: actions/checkout@v7.0.1
       with:
         submodules: true
-    - uses: ./.github/actions/install-rust
+    - uses: $/.github/actions/install-rust
     - run: |
         rustup target add wasm32-wasip2 wasm32-wasip1 wasm32-unknown-unknown
         cd /tmp
@@ -1160,10 +1114,10 @@ jobs:
       deployments: write
       contents: write
     steps:
-    - uses: actions/checkout@v6
+    - uses: actions/checkout@v7.0.1
       with:
         submodules: true
-    - uses: ./.github/actions/install-rust
+    - uses: $/.github/actions/install-rust
     - run: rustup target add wasm32-wasip2 wasm32-wasip1 wasm32-unknown-unknown
 
     - name: Install wasm-tools
@@ -1177,7 +1131,7 @@ jobs:
       env:
         VERSION: ${{ github.sha }}
 
-    - uses: actions/upload-artifact@v6
+    - uses: actions/upload-artifact@v7.0.2
       with:
         name: bins-wasi-preview1-component-adapter
         path: target/wasm32-unknown-unknown/release/wasi_snapshot_preview1.*.wasm
@@ -1187,11 +1141,11 @@ jobs:
     needs: build-preview1-component-adapter
     runs-on: ubuntu-latest
     steps:
-    - uses: actions/checkout@v6
+    - uses: actions/checkout@v7.0.1
       with:
         submodules: true
-    - uses: ./.github/actions/install-rust
-    - uses: ./.github/actions/build-adapter-provider
+    - uses: $/.github/actions/install-rust
+    - uses: $/.github/actions/build-adapter-provider
       with:
         run-id: ${{ github.run_id }}
 
@@ -1202,11 +1156,11 @@ jobs:
     if: needs.determine.outputs.run-full
     runs-on: ubuntu-latest
     steps:
-    - uses: actions/checkout@v6
+    - uses: actions/checkout@v7.0.1
       with:
         submodules: true
-    - uses: ./.github/actions/install-rust
-    - uses: ./.github/actions/cargo-install
+    - uses: $/.github/actions/install-rust
+    - uses: $/.github/actions/cargo-install
       with:
         crate: cbindgen
         version: 0.29.0
@@ -1229,10 +1183,10 @@ jobs:
       working-directory: ./examples/min-platform
       env:
         WASMTIME_SIGNALS_BASED_TRAPS: 1
-        MIN_PLATFORM_TEST_DISABLE_WASI: 1
+        MIN_PLATFORM_EXAMPLE_DISABLE_WASI: 1
 
     # Add the `wasmtime-platform.h` file as a release artifact
-    - uses: actions/upload-artifact@v6
+    - uses: actions/upload-artifact@v7.0.2
       with:
         name: wasmtime-platform-header
         path: examples/min-platform/embedding/wasmtime-platform.h
@@ -1243,10 +1197,10 @@ jobs:
     name: Run benchmarks
     runs-on: ubuntu-latest
     steps:
-    - uses: actions/checkout@v6
+    - uses: actions/checkout@v7.0.1
       with:
         submodules: true
-    - uses: ./.github/actions/install-rust
+    - uses: $/.github/actions/install-rust
     - run: rustup target add wasm32-wasip2 wasm32-wasip1
     - run: cargo test --benches --release
 
@@ -1257,10 +1211,10 @@ jobs:
     name: Meta deterministic check
     runs-on: ubuntu-latest
     steps:
-    - uses: actions/checkout@v6
+    - uses: actions/checkout@v7.0.1
       with:
         submodules: true
-    - uses: ./.github/actions/install-rust
+    - uses: $/.github/actions/install-rust
     - run: cd cranelift/codegen && cargo build --features all-arch
     - run: ci/ensure_deterministic_build.sh
 
@@ -1269,10 +1223,10 @@ jobs:
     if: github.repository == 'bytecodealliance/wasmtime' && needs.determine.outputs.run-full
     runs-on: ubuntu-latest
     steps:
-    - uses: actions/checkout@v6
+    - uses: actions/checkout@v7.0.1
       with:
         submodules: true
-    - uses: ./.github/actions/install-rust
+    - uses: $/.github/actions/install-rust
     - run: |
         cd ${{ runner.tool_cache }}
         curl --retry 5 --retry-all-errors -L -o sccache.tar.gz \
@@ -1281,11 +1235,10 @@ jobs:
         rm sccache.tar.gz
         echo "`pwd`/sccache-0.2.13-x86_64-unknown-linux-musl" >> $GITHUB_PATH
         echo RUSTC_WRAPPER=sccache >> $GITHUB_ENV
-    - run: rustc scripts/publish.rs
     # Make sure the tree is publish-able as-is
-    - run: ./publish verify
+    - run: cargo run -p wasmtime-publish verify
     # Make sure we can bump version numbers for the next release
-    - run: ./publish bump
+    - run: cargo run -p wasmtime-publish bump-major
 
   # Run a subset of tests under MIRI on CI to help check the `unsafe` code in
   # Wasmtime to make sure it's at least not obviously incorrect for basic usage.
@@ -1318,14 +1271,19 @@ jobs:
     env:
       MIRIFLAGS: -Zmiri-permissive-provenance
     steps:
-    - uses: actions/checkout@v6
+    - uses: actions/checkout@v7.0.1
       with:
         submodules: true
-    - uses: ./.github/actions/install-rust
+    - uses: $/.github/actions/install-rust
       with:
         toolchain: wasmtime-ci-pinned-nightly
     - run: rustup component add rust-src miri
-    - uses: ./.github/actions/cargo-install
+    # There's a seemingly bug on nightly right now where miri's assembly of
+    # the sysroot generates a Cargo warning about an unused `sysroot`
+    # dependency. Turn off deny-warnings for now entirely and rely on other
+    # jobs in CI to catch warnings.
+    - run: echo CARGO_BUILD_WARNINGS=allow >> "$GITHUB_ENV"
+    - uses: $/.github/actions/cargo-install
       with:
         crate: cargo-nextest
         version: 0.9.133
@@ -1335,19 +1293,79 @@ jobs:
     - run: ${{ matrix.script }}
       if: ${{ matrix.script }}
 
-  # Check the ISLE verifier builds/runs (without invoking the SMT solver, for now).
-  isle_veri_basic_check:
+  # Run the full ISLE verifier (see cranelift/isle/veri/) incrementally on top
+  # of a shared SMT query cache. Cache misses are solved with cvc5/z3, so this
+  # is fast when the cache is warm and can take a long time when it is cold.
+  #
+  # The cache is a named entry in the actions cache, keyed by a hash of the
+  # ISLE sources and the ISLE toolchain (see `hashFiles` in the cache key).
+  # Caches saved by merge-queue runs are stored in the default branch's
+  # cache scope and are visible to every PR and future merge-queue run, so
+  # each distinct ISLE state gets exactly one immutable entry on `main`, and
+  # no branch ever needs to "update" an existing entry: a new ISLE state is
+  # a new key. PR runs read those entries and, when their ISLE state is new,
+  # save an entry scoped to their own merge ref, so repeated runs of the
+  # same PR verify incrementally on top of their previous run's cache.
+  #
+  # The rebuilt cache is also uploaded as the `isle-veri-cache` run
+  # artifact; the `publish-artifacts.yml` workflow publishes it as the
+  # `isle-veri-cache.tar.gz` asset on the rolling `dev` release so local
+  # users can download it with `cranelift/isle/veri/setup/download-cache.sh`.
+  # That asset is a convenience snapshot for humans; CI itself only uses the
+  # named cache above.
+  isle_veri_full_check:
     needs: determine
-    if: needs.determine.outputs.run-full
-    name: ISLE verifier basic check
+    if: needs.determine.outputs.run-isle-veri
+    name: ISLE verifier full check
     runs-on: ubuntu-latest
+    # Runs can be cold and take a long time; most will not take this long.
+    timeout-minutes: 360
     steps:
-    - uses: actions/checkout@v6
+    - uses: actions/checkout@v7.0.1
       with:
         submodules: true
-    - uses: ./.github/actions/install-rust
-    - run: cargo run -p cranelift-isle-veri --bin veri -- --config cranelift/isle/veri/configs/aarch64-fast.args --skip-solver
-    - run: cargo run -p cranelift-isle-veri --bin veri -- --name x64 --rule iadd_base_case_32_or_64_lea --skip-solver
+    - uses: $/.github/actions/install-rust
+    - uses: $/.github/actions/apt-get-install
+      with:
+        packages: wget unzip
+    - name: Install SMT solvers (cvc5, z3)
+      run: |
+        solver_dir="$HOME/.cache/smt-solvers"
+        mkdir -p "${solver_dir}/bin"
+        ./cranelift/isle/veri/setup/install-cvc5.sh -i "${solver_dir}"
+        ./cranelift/isle/veri/setup/install-z3.sh -b "${solver_dir}/bin"
+    - name: Add solvers to PATH
+      run: echo "$HOME/.cache/smt-solvers/bin" >> "${GITHUB_PATH}"
+    - name: Restore and save verifier cache
+      uses: actions/cache@v6.1.0
+      with:
+        path: cranelift/isle/veri/cache
+        # Bump `v1` if the cache format changes. `hashFiles` covers the ISLE
+        # sources and the ISLE toolchain itself by hashing the paths and
+        # contents of all matching files.
+        #
+        # Note: keep this key in sync with the same key in the
+        # `isle-veri-cache` job in `publish-artifacts.yml`.
+        key: isle-veri-cache-v1-${{ hashFiles('cranelift/isle/**/*.rs', 'cranelift/codegen/**/*.isle') }}
+        restore-keys: |
+          isle-veri-cache-v1-
+    - name: Verify and rebuild cache
+      env:
+        # Per-SMT-query timeout, in seconds (see the `--timeout` option in
+        # cranelift/isle/veri/veri/src/bin/veri.rs).
+        ISLE_VERI_TIMEOUT: "90"
+        # Print the counterexample for each verification failure.
+        ISLE_VERI_PRINT_COUNTEREXAMPLE: "1"
+      run: |
+        mkdir -p cranelift/isle/veri/cache
+        ./cranelift/isle/veri/verify.sh rebuild-cache aarch64 opt x64-iadd-base-case
+    - name: Package rebuilt cache
+      run: tar czf isle-veri-cache.tar.gz -C cranelift/isle/veri cache
+    - name: Upload cache tarball as run artifact
+      uses: actions/upload-artifact@v7.0.2
+      with:
+        name: isle-veri-cache
+        path: isle-veri-cache.tar.gz
 
   # Perform release builds of `wasmtime` and `libwasmtime.so`. Builds a variety
   # of platforms and architectures and then uploads the release artifacts to
@@ -1364,7 +1382,7 @@ jobs:
       matrix: ${{ fromJson(needs.determine.outputs.build-matrix) }}
     env: ${{ matrix.env || fromJSON('{}') }}
     steps:
-    - uses: actions/checkout@v6
+    - uses: actions/checkout@v7.0.1
       with:
         submodules: true
 
@@ -1375,17 +1393,17 @@ jobs:
     #
     # The goal here is to hit the network less because apt-get servers tend
     # to be relatively flaky...
-    - uses: ./.github/actions/docker-build-cached
+    - uses: $/.github/actions/docker-build-cached
       if: ${{ matrix.env.DOCKER_IMAGE }}
       with:
         context: ci/docker
         file: ${{ matrix.env.DOCKER_IMAGE }}
         cache_key_prefix: docker-${{ matrix.target }}
 
-    - uses: ./.github/actions/install-ninja
+    - uses: $/.github/actions/install-ninja
       if: '${{ !matrix.env.DOCKER_IMAGE }}'
 
-    - uses: ./.github/actions/install-rust
+    - uses: $/.github/actions/install-rust
       with:
         toolchain: ${{ matrix.rust }}
     - run: |
@@ -1397,7 +1415,7 @@ jobs:
     - run: ./ci/build-src-tarball.sh
       if: matrix.build == 'x86_64-linux'
 
-    - uses: ./.github/actions/android-ndk
+    - uses: $/.github/actions/android-ndk
       if: contains(matrix.target, 'android')
       with:
         target: ${{ matrix.target }}
@@ -1408,10 +1426,21 @@ jobs:
     # unconditionally to this workflow's files so we have a copy of them.
     - run: ./ci/build-tarballs.sh "${{ matrix.build }}" "${{ matrix.target }}"
 
-    - uses: actions/upload-artifact@v6
+    - uses: actions/upload-artifact@v7.0.2
       with:
         name: bins-${{ matrix.build }}
         path: dist
+
+  verify-gh-actions-lockfile:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - name: Verify actions.lock is up to date
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh extension install github/gh-actions-lock
+          gh actions-lock --verify
 
   # This is a "join node" which depends on all prior workflows. The merge queue,
   # for example, gates on this to ensure that everything has executed
@@ -1437,8 +1466,6 @@ jobs:
       - test
       - test_capi
       - test_debug_dwarf
-      - test_fuzzing
-      - test_wasi_nn
       - test_nightly
       - build
       - rustfmt
@@ -1458,12 +1485,13 @@ jobs:
       - verify-publish
       - determine
       - miri
-      - isle_veri_basic_check
+      - isle_veri_full_check
       - build-preview1-component-adapter
       - build-preview1-component-adapter-provider
       - test-min-platform-example
       - check_js
       - gc_zeal
+      - verify-gh-actions-lockfile
     if: always()
     steps:
     # Calculate the exit status of the whole CI workflow.
@@ -1478,9 +1506,10 @@ jobs:
   # "automatically-tag-and-release-this-commit" within merged PRs/commits. Once
   # that term is found the current version of `Cargo.toml`, the `wasmtime-cli`
   # Cargo.toml, is created as a tag and the tag is pushed to the repo.
-  # Currently the tag is created through the GitHub API with an access token to
-  # ensure that CI is further triggered for the tag itself which performs the
-  # full release process.
+  # The tag is created with the default `GITHUB_TOKEN`, and events created by
+  # that token do not trigger further workflows. The workflows which perform
+  # the actual release, `publish-to-cratesio.yml` and `publish-artifacts.yml`,
+  # are therefore explicitly dispatched on the new tag afterwards.
   #
   # Note that this depends on the `ci-status` step above which is the "join"
   # point of this workflow for when everything succeeds. the purpose of that is
@@ -1496,8 +1525,11 @@ jobs:
       && github.event_name == 'push'
       && startsWith(github.ref, 'refs/heads/release-')
       && github.repository == 'bytecodealliance/wasmtime'
+    permissions:
+      contents: write
+      actions: write
     steps:
-    - uses: actions/checkout@v6
+    - uses: actions/checkout@v7.0.1
       with:
         submodules: true
         fetch-depth: 0
@@ -1516,17 +1548,17 @@ jobs:
           echo "push_tag=no" >> $GITHUB_OUTPUT
         fi
       id: tag
-    - name: Push the tag
+    - name: Push the tag and start the release
       run: |
-        git_refs_url=$(jq .repository.git_refs_url $GITHUB_EVENT_PATH | tr -d '"' | sed 's/{\/sha}//g')
-        curl -iX POST $git_refs_url \
-          -H "Authorization: token ${{ secrets.PERSONAL_ACCESS_TOKEN }}" \
-          -d @- << EOF
-        {
-          "ref": "refs/tags/v${{ steps.tag.outputs.version }}",
-          "sha": "${{ steps.tag.outputs.sha }}"
-        }
-        EOF
+        set -ex
+        tag=v${{ steps.tag.outputs.version }}
+        gh api -X POST repos/${{ github.repository }}/git/refs \
+          -f ref=refs/tags/$tag \
+          -f sha=${{ steps.tag.outputs.sha }}
+        gh workflow run publish-to-cratesio.yml --ref $tag
+        gh workflow run publish-artifacts.yml --ref $tag
+      env:
+        GH_TOKEN: ${{ github.token }}
       if: steps.tag.outputs.push_tag == 'yes'
 
   # File an issue on the repo if this run failed and was triggered via
@@ -1542,10 +1574,11 @@ jobs:
       always()
       && needs.ci-status.result != 'success'
       && github.event_name == 'workflow_dispatch'
+      && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/release-'))
     permissions:
       issues: write
     steps:
-    - uses: actions/github-script@v8
+    - uses: actions/github-script@v9.0.0
       with:
         script: |
           github.rest.issues.create({

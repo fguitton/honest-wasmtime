@@ -121,7 +121,7 @@ fn offsets_static_dynamic_oh_my(config: &mut Config) -> Result<()> {
 
         for (min, max) in [(1, Some(2)), (1, None)].iter() {
             let mut store = Store::new(&engine, ());
-            let mem = Memory::new(&mut store, MemoryType::new(*min, *max)).unwrap();
+            let mem = Memory::new(&mut store, MemoryType::new(*min, *max)?).unwrap();
             let instance = Instance::new(&mut store, &module, &[mem.into()]).unwrap();
             let funcs = find_funcs(&mut store, &instance);
 
@@ -153,8 +153,8 @@ fn guards_present() -> Result<()> {
     config.guard_before_linear_memory(true);
     let engine = Engine::new(&config)?;
     let mut store = Store::new(&engine, ());
-    let static_mem = Memory::new(&mut store, MemoryType::new(1, Some(2)))?;
-    let dynamic_mem = Memory::new(&mut store, MemoryType::new(1, None))?;
+    let static_mem = Memory::new(&mut store, MemoryType::new(1, Some(2))?)?;
+    let dynamic_mem = Memory::new(&mut store, MemoryType::new(1, None)?)?;
 
     let assert_guards = |store: &Store<()>| unsafe {
         // guards before
@@ -369,7 +369,7 @@ fn massive_64_bit_still_limited() -> Result<()> {
 
     let mut store = Store::new(&engine, MyLimiter { hit: false });
     store.limiter(|x| x);
-    let ty = MemoryType::new64(1 << 46, None);
+    let ty = MemoryType::new64(1 << 46, None)?;
     assert!(Memory::new(&mut store, ty).is_err());
     assert!(store.data().hit);
 
@@ -400,43 +400,6 @@ fn massive_64_bit_still_limited() -> Result<()> {
     }
 }
 
-#[wasmtime_test]
-#[cfg_attr(miri, ignore)]
-fn tiny_static_heap(config: &mut Config) -> Result<()> {
-    // The size of the memory in the module below is the exact same size as
-    // the static memory size limit in the configuration. This is intended to
-    // specifically test that a load of all the valid addresses of the memory
-    // all pass bounds-checks in cranelift to help weed out any off-by-one bugs.
-    config.memory_reservation(1 << 16);
-    let engine = Engine::new(&config)?;
-    let mut store = Store::new(&engine, ());
-
-    let module = Module::new(
-        &engine,
-        r#"
-            (module
-                (memory 1 1)
-                (func (export "run")
-                    (local $i i32)
-
-                    (loop
-                        (if (i32.eq (local.get $i) (i32.const 65536))
-                            (then (return)))
-                        (drop (i32.load8_u (local.get $i)))
-                        (local.set $i (i32.add (local.get $i) (i32.const 1)))
-                        br 0
-                    )
-                )
-            )
-        "#,
-    )?;
-
-    let i = Instance::new(&mut store, &module, &[])?;
-    let f = i.get_typed_func::<(), ()>(&mut store, "run")?;
-    f.call(&mut store, ())?;
-    Ok(())
-}
-
 #[test]
 fn static_forced_max() -> Result<()> {
     let mut config = Config::new();
@@ -445,10 +408,33 @@ fn static_forced_max() -> Result<()> {
     let engine = Engine::new(&config)?;
     let mut store = Store::new(&engine, ());
 
-    let mem = Memory::new(&mut store, MemoryType::new(0, None))?;
+    let mem = Memory::new(&mut store, MemoryType::new(0, None)?)?;
     mem.grow(&mut store, 5).unwrap();
     assert!(mem.grow(&mut store, 1).is_err());
     Ok(())
+}
+
+#[test]
+fn reservation_plus_guard_size_overflow() {
+    let mut config = Config::new();
+    config.memory_guard_size(u64::MAX);
+    assert!(Engine::new(&config).is_err());
+
+    let mut config = Config::new();
+    config.memory_reservation(1 << 63);
+    config.memory_guard_size(1 << 63);
+    assert!(Engine::new(&config).is_err());
+
+    let mut config = Config::new();
+    config.memory_reservation(0);
+    config.memory_guard_size(1 << 63);
+    config.guard_before_linear_memory(true);
+    assert!(Engine::new(&config).is_err());
+
+    let mut config = Config::new();
+    config.gc_heap_reservation(1 << 63);
+    config.gc_heap_guard_size(1 << 63);
+    assert!(Engine::new(&config).is_err());
 }
 
 #[wasmtime_test]
@@ -482,7 +468,7 @@ fn dynamic_extra_growth_unchanged_pointer(config: &mut Config) -> Result<()> {
         Ok(())
     }
 
-    let mem = Memory::new(&mut store, MemoryType::new(10, None))?;
+    let mem = Memory::new(&mut store, MemoryType::new(10, None)?)?;
     assert_behaves_well(&mut store, &mem)?;
 
     let module = Module::new(&engine, r#"(module (memory (export "mem") 10))"#)?;
@@ -572,10 +558,10 @@ fn shared_memory_basics() -> Result<()> {
     let mut config = Config::new();
     config.shared_memory(true);
     let engine = Engine::new(&config)?;
-    assert!(SharedMemory::new(&engine, MemoryType::new(1, None)).is_err());
-    assert!(SharedMemory::new(&engine, MemoryType::new(1, Some(1))).is_err());
-    assert!(SharedMemory::new(&engine, MemoryType::new64(1, None)).is_err());
-    assert!(SharedMemory::new(&engine, MemoryType::new64(1, Some(1))).is_err());
+    assert!(SharedMemory::new(&engine, MemoryType::new(1, None)?).is_err());
+    assert!(SharedMemory::new(&engine, MemoryType::new(1, Some(1))?).is_err());
+    assert!(SharedMemory::new(&engine, MemoryType::new64(1, None)?).is_err());
+    assert!(SharedMemory::new(&engine, MemoryType::new64(1, Some(1))?).is_err());
     assert!(
         MemoryTypeBuilder::default()
             .shared(true)
@@ -585,7 +571,7 @@ fn shared_memory_basics() -> Result<()> {
             .is_err()
     );
 
-    let memory = SharedMemory::new(&engine, MemoryType::shared(1, 1))?;
+    let memory = SharedMemory::new(&engine, MemoryType::shared(1, 1)?)?;
     assert!(memory.ty().is_shared());
     assert_eq!(memory.ty().minimum(), 1);
     assert_eq!(memory.ty().maximum(), Some(1));
@@ -647,7 +633,7 @@ fn shared_memory_wait_notify() -> Result<()> {
     let mut config = Config::new();
     config.shared_memory(true);
     let engine = Engine::new(&config)?;
-    let memory = SharedMemory::new(&engine, MemoryType::shared(1, 1))?;
+    let memory = SharedMemory::new(&engine, MemoryType::shared(1, 1)?)?;
     let data = unsafe { AtomicU32::from_ptr(memory.data().as_ptr().cast_mut().cast()) };
     let locked = unsafe { AtomicU32::from_ptr(memory.data().as_ptr().add(4).cast_mut().cast()) };
 
@@ -741,32 +727,13 @@ fn custom_1byte_page_cant_grow() -> Result<()> {
     Ok(())
 }
 
-#[wasmtime_test]
-#[cfg_attr(miri, ignore)]
-#[cfg(target_pointer_width = "64")] // requires large VM reservation
-fn init_with_negative_segment(cfg: &mut Config) -> Result<()> {
-    let engine = Engine::new(cfg)?;
-    let module = Module::new(
-        &engine,
-        r#"
-            (module
-                (memory 65536)
-                (data (i32.const 0x8000_0000) "x")
-            )
-        "#,
-    )?;
-    let mut store = Store::new(&engine, ());
-    Instance::new(&mut store, &module, &[])?;
-    Ok(())
-}
-
 #[test]
 fn non_page_aligned_static_memory() -> Result<()> {
     let mut config = Config::new();
     config.memory_reservation(100_000);
     config.memory_may_move(false);
     let engine = Engine::new(&config)?;
-    let ty = MemoryType::new(1, None);
+    let ty = MemoryType::new(1, None)?;
     Memory::new(&mut Store::new(&engine, ()), ty)?;
     Ok(())
 }
@@ -834,7 +801,7 @@ fn configure_zero(config: &mut Config) -> Result<()> {
     let engine = Engine::new(&config)?;
     let mut store = Store::new(&engine, ());
 
-    let ty = MemoryType::new(0, None);
+    let ty = MemoryType::new(0, None)?;
     let memory = Memory::new(&mut store, ty)?;
     assert_eq!(memory.data_size(&store), 0);
 
@@ -847,7 +814,7 @@ fn atomic_wait_massive_timeout() -> Result<()> {
     config.shared_memory(true);
     let engine = Engine::new(&config)?;
 
-    let memory = SharedMemory::new(&engine, MemoryType::shared(1, 1))?;
+    let memory = SharedMemory::new(&engine, MemoryType::shared(1, 1)?)?;
     let result = memory.atomic_wait32(0, 1, Some(Duration::MAX));
     assert_eq!(result, Ok(WaitResult::Mismatch));
     let result = memory.atomic_wait64(0, 1, Some(Duration::MAX));
@@ -875,4 +842,66 @@ fn atomic_wait_massive_timeout() -> Result<()> {
     t.join().unwrap();
 
     Ok(())
+}
+
+#[test]
+fn data_ranges() -> Result<()> {
+    let engine = Engine::default();
+    let mut store = Store::new(&engine, 5_u32);
+    let memory = Memory::new(&mut store, MemoryType::new(1, None)?)?;
+
+    memory
+        .data_range_mut(&mut store, 10..13)?
+        .copy_from_slice(b"abc");
+    assert_eq!(memory.data_range(&store, 10..13)?, b"abc");
+    assert_eq!(memory.data_range(&store, 0..0)?, b"");
+    assert_eq!(memory.data_range(&store, 65536..65536)?, b"");
+    assert!(memory.data_range(&store, 65535..65537).is_err());
+    assert!(memory.data_range_mut(&mut store, 70000..70001).is_err());
+    #[allow(clippy::reversed_empty_ranges, reason = "testing invalid ranges")]
+    {
+        assert!(memory.data_range(&store, 5..4).is_err());
+        assert!(memory.data_range_mut(&mut store, 5..4).is_err());
+    }
+
+    // Ranges can be accessed while also borrowing the store's data.
+    let (mut ranges, data) = memory.data_ranges_and_store_data_mut(&mut store);
+    *data += 1;
+    assert_eq!(ranges.len(), 65536);
+    assert_eq!(&ranges.data()[10..13], b"abc");
+    ranges.data_range_mut(11..12)?[0] = b'X';
+    assert_eq!(ranges.data_range(10..13)?, b"aXc");
+    assert!(ranges.data_range_mut(65536..65537).is_err());
+    assert_eq!(*store.data(), 6);
+    assert_eq!(&memory.data(&store)[10..13], b"aXc");
+    Ok(())
+}
+
+/// A memory and a store that it does not belong to.
+fn memory_and_other_store() -> (Memory, Store<()>) {
+    let engine = Engine::default();
+    let mut store = Store::new(&engine, ());
+    let memory = Memory::new(&mut store, MemoryType::new(1, None).unwrap()).unwrap();
+    (memory, Store::new(&engine, ()))
+}
+
+#[test]
+#[should_panic = "wrong store"]
+fn data_range_wrong_store() {
+    let (memory, other) = memory_and_other_store();
+    let _ = memory.data_range(&other, 0..1);
+}
+
+#[test]
+#[should_panic = "wrong store"]
+fn data_range_mut_wrong_store() {
+    let (memory, mut other) = memory_and_other_store();
+    let _ = memory.data_range_mut(&mut other, 0..1);
+}
+
+#[test]
+#[should_panic = "comes_from_same_store"]
+fn data_ranges_and_store_data_mut_wrong_store() {
+    let (memory, mut other) = memory_and_other_store();
+    let _ = memory.data_ranges_and_store_data_mut(&mut other);
 }

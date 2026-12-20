@@ -52,16 +52,21 @@
 // referenced in the generated output.
 //
 // Note that this has an additional "hack" such that when docs.rs is documenting
-// this crate (or CI) then `include_generated_code_from_file` is unconditionally
-// turned on. This makes `[source]` links on documentation show the actual
-// generated code rather than just the `bindgen!` macro invocation, which can be
-// helpful when exploring code.
+// this crate (or CI) then `debug` is unconditionally turned on. This makes
+// `[source]` links on documentation show the actual generated code rather than
+// just the `bindgen!` macro invocation, which can be helpful when exploring
+// code.
 #[cfg(docsrs)]
 macro_rules! bindgen {
     ({$($t:tt)*}) => (crate::component::bindgen!({
         $($t)*
         wasmtime_crate: crate,
-        include_generated_code_from_file: true,
+        // On docs.rs itself the source directory is read-only so pick $OUT_DIR
+        // as some semi-relevant location. This works because wasmtime itself
+        // has a build script so the env var is set, and the support for such an
+        // env var in `bindgen!` itself is something we don't speak much of as
+        // it's a hack to support it.
+        debug: "$OUT_DIR/bindgen",
     }););
 }
 #[cfg(not(docsrs))]
@@ -450,7 +455,9 @@ pub mod _5_all_world_export_kinds;
 ///   example to [`GuestLogger`] here.
 /// * Resource-related methods all take a [`ResourceAny`] as an argument or
 ///   a return value.
-/// * The [`ResourceAny`] must be explicitly dropped.
+/// * The WIT signature determines ownership. A `logger` parameter transfers
+///   ownership, while `borrow<logger>` borrows the resource for one call.
+/// * The host must explicitly drop each owned [`ResourceAny`] it retains.
 ///
 /// [`ResourceAny`]: crate::component::ResourceAny
 /// [`Guest`]: _6_exported_resources::exports::example::exported_resources::logging::Guest
@@ -479,6 +486,21 @@ pub mod _5_all_world_export_kinds;
 ///     let guest = bindings.example_exported_resources_logging();
 ///     let logger = guest.logger();
 ///
+///     // Free interface functions are methods on `guest`. A function that
+///     // returns a WIT `logger` gives the host an owned `ResourceAny`.
+///     let returned_logger = guest.call_get_default_logger(&mut store)?;
+///
+///     // Both `logger` and `borrow<logger>` parameters are `ResourceAny` in
+///     // Rust, so the WIT signature determines ownership. `inspect-logger`
+///     // takes `borrow<logger>`, so the host keeps ownership after this call.
+///     let max_level = guest.call_inspect_logger(&mut store, returned_logger)?;
+///     logger.call_log(&mut store, returned_logger, max_level, "hello!")?;
+///
+///     // The host must either drop an owned resource or transfer it back to
+///     // the guest. This also applies to resources nested in records,
+///     // variants, lists, and other values.
+///     returned_logger.resource_drop(&mut store)?;
+///
 ///     // Resource methods are all attached to `logger` and take the
 ///     // `ResourceAny` parameter explicitly.
 ///     let my_logger = logger.call_constructor(&mut store, Level::Warn)?;
@@ -487,9 +509,10 @@ pub mod _5_all_world_export_kinds;
 ///
 ///     logger.call_log(&mut store, my_logger, Level::Debug, "hello!")?;
 ///
-///     // The `ResourceAny` type has no destructor but when the host is done
-///     // with it it needs to invoke the guest-level destructor.
-///     my_logger.resource_drop(&mut store)?;
+///     // `take-logger` takes an owned WIT `logger`, so this call transfers
+///     // ownership to the guest. `ResourceAny` is `Copy`, but the host must
+///     // not drop or reuse `my_logger` afterwards.
+///     guest.call_take_logger(&mut store, my_logger)?;
 ///
 ///     Ok(())
 /// }
@@ -501,67 +524,119 @@ pub mod _6_exported_resources;
 /// Notable differences from [`_4_imported_resources`] are:
 /// * async functions are used
 /// * enabled async in bindgen! macro
+/// * flags configured for individual resource functions
+/// * `*_async` entry points are required, such as `instantiate_async`,
+///   awaiting `call_*` functions, and [`ResourceAny::resource_drop_async`]
 ///
-/// See [wasi_async_example](https://github.com/bytecodealliance/wasmtime/blob/main/examples/wasip1-async/main.rs) for async function calls on a host.
+/// See [wasi_async_example](https://github.com/bytecodealliance/wasmtime/blob/main/examples/wasip2-async/main.rs) for async function calls on a host.
+///
+/// [`ResourceAny::resource_drop_async`]: crate::component::ResourceAny::resource_drop_async
 ///
 /// ```rust
-/// use wasmtime::Result;
-/// use wasmtime::component::{bindgen, ResourceTable, Resource};
-/// use example::imported_resources::logging::{Level, Host, HostLogger};
+/// use wasmtime::{
+///     Config, Engine, Result, Store,
+///     component::{bindgen, Component, HasSelf, Linker, ResourceTable},
+/// };
 ///
 #[doc = include_str!("./_7_async.rs")]
 ///
+/// use self::example::resource_async::logging::{self as bindings, Level};
+///
 /// #[derive(Default)]
-/// struct MyState {
+/// struct State {
 ///     // Manages the mapping of `MyLogger` structures to `Resource<MyLogger>`.
 ///     table: ResourceTable,
 /// }
 ///
-/// // There are no free-functions on `interface logging`, so this is an empty
-/// // impl.
-/// impl Host for MyState {}
-///
 /// // This separate `HostLogger` trait serves to act as a namespace for just
 /// // the `logger`-related resource methods.
-/// impl HostLogger for MyState {
-///     // A `constructor` in WIT maps to a `new` function in Rust.
-///     async fn new(&mut self, max_level: Level) -> Result<Resource<MyLogger>> {
-///         let id = self.table.push(MyLogger { max_level })?;
-///         Ok(id)
-///     }
-///
-///     async fn get_max_level(&mut self, logger: Resource<MyLogger>) -> Result<Level> {
-///         debug_assert!(!logger.owned());
-///         let logger = self.table.get(&logger)?;
-///         Ok(logger.max_level)
-///     }
-///
-///     async fn set_max_level(&mut self, logger: Resource<MyLogger>, level: Level) -> Result<()> {
-///         debug_assert!(!logger.owned());
-///         let logger = self.table.get_mut(&logger)?;
-///         logger.max_level = level;
-///         Ok(())
-///     }
-///
-///     async fn log(&mut self, logger: Resource<MyLogger>, level: Level, msg: String) -> Result<()> {
-///         debug_assert!(!logger.owned());
-///         let logger = self.table.get_mut(&logger)?;
-///         if (level as u32) <= (logger.max_level as u32) {
-///             println!("{msg}");
-///         }
-///         Ok(())
-///     }
-///
-///     async fn drop(&mut self, logger: Resource<MyLogger>) -> Result<()> {
-///         debug_assert!(logger.owned());
-///         let _logger: MyLogger = self.table.delete(logger)?;
+/// impl bindings::HostLogger for State {
+///     fn drop(
+///         &mut self,
+///         rep: wasmtime::component::Resource<bindings::Logger>,
+///     ) -> wasmtime::Result<()> {
+///         self.table.delete(rep)?;
 ///         // ... custom destruction logic here if necessary, otherwise
 ///         // a `Drop for MyLogger` would also work.
 ///         Ok(())
 ///     }
+///
+///     fn get_max_level(
+///         &mut self,
+///         self_: wasmtime::component::Resource<MyLogger>,
+///     ) -> wasmtime::Result<bindings::Level> {
+///         let logger = self.table.get(&self_)?;
+///         Ok(logger.max_level)
+///     }
+///
+///     // A `constructor` in WIT maps to a `new` function in Rust.
+///     fn new(
+///         &mut self,
+///         max_level: bindings::Level,
+///     ) -> wasmtime::Result<wasmtime::component::Resource<bindings::Logger>> {
+///         let id = self.table.push(MyLogger { max_level })?;
+///         Ok(id)
+///     }
+///
+///     fn set_max_level(
+///         &mut self,
+///         self_: wasmtime::component::Resource<MyLogger>,
+///         level: bindings::Level,
+///     ) -> wasmtime::Result<()> {
+///         let logger = self.table.get_mut(&self_)?;
+///         logger.max_level = level;
+///         Ok(())
+///     }
 /// }
 ///
-/// # fn main() {}
+/// impl<T> bindings::HostLoggerWithStore<T> for HasSelf<State> {
+///     async fn log(
+///         accessor: &wasmtime::component::Accessor<T, Self>,
+///         self_: wasmtime::component::Resource<MyLogger>,
+///         level: Level,
+///         msg: String,
+///     ) -> wasmtime::Result<()> {
+///         // Do something that blocks
+///         tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+///
+///         accessor.with(|mut access| {
+///             let state = access.get();
+///             let logger = state.table.get(&self_)?;
+///             if (level as u32) <= (logger.max_level as u32) {
+///                 println!("{msg}");
+///             }
+///             Ok(())
+///         })
+///     }
+/// }
+///
+/// // There are no free-functions on `interface logging`, so this is an empty
+/// // impl that satisfies the trait bounds required by the linker.
+/// impl bindings::Host for State {}
+///
+/// #[tokio::main]
+/// async fn main() -> Result<()> {
+///     # if true { return Ok(()) }
+///     let mut config = Config::new();
+///     config.wasm_component_model_async(true);
+///
+///     let engine = Engine::new(&config)?;
+///     let component = Component::from_file(&engine, "/path/to/component")?;
+///     let mut store = Store::new(&engine, State::default());
+///
+///     let mut linker = Linker::<State>::new(&engine);
+///     bindings::add_to_linker::<_, HasSelf<State>>(&mut linker, |state| state)?;
+///
+///     // If you try to use the `App::instantiate` method, you'll get a runtime error that
+///     // looks something like:
+///     // "Error: store configuration requires that `*_async` functions are used instead"
+///     let bindings = App::instantiate_async(&mut store, &component, &linker).await?;
+///     let bindings = crate::App::instantiate_async(&mut store, &component, &linker).await?;
+///     store
+///       .run_concurrent(async |accessor| bindings.call_run(&accessor).await)
+///       .await??;
+///     Ok(())
+/// }
 /// ```
 pub mod _7_async;
 
@@ -592,10 +667,10 @@ pub mod _7_async;
 ///     type Data<'a> = &'a mut MyState;
 /// }
 ///
-/// impl MyWorldImportsWithStore for MyState {
+/// impl<T> MyWorldImportsWithStore<T> for MyState {
 ///     /// Synchronous functions that have access to the store are defined in
 ///     /// Rust as a normal `fn` with an `Access` as the first parameter.
-///     fn sync_with_store<T>(mut host: Access<'_, T, Self>) {
+///     fn sync_with_store(mut host: Access<'_, T, Self>) {
 ///         // The `Access` type implements `AsContextMut` to manipulate and
 ///         // operate on the store.
 ///         let mut store: StoreContextMut<'_, T> = host.as_context_mut();
@@ -608,7 +683,7 @@ pub mod _7_async;
 ///
 ///     /// Asynchronous functions that have access to the store are defined in
 ///     /// Rust as an `async fn` with an `Accessor` as the first parameter.
-///     async fn async_with_store<T>(accessor: &Accessor<T, Self>) {
+///     async fn async_with_store(accessor: &Accessor<T, Self>) {
 ///         // The `Accessor` type does not implement `AsContextMut` directly
 ///         // and instead represents the ability to, synchronously, work with
 ///         // the store. Notably borrows into the store or `Self` cannot be

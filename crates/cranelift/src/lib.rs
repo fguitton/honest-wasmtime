@@ -15,13 +15,14 @@
 #![warn(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 
 use cranelift_codegen::{
-    FinalizedMachReloc, FinalizedRelocTarget, MachTrap, binemit,
+    MachReloc, MachTrap, RelocTarget, binemit,
     cursor::FuncCursor,
     ir::{self, AbiParam, ArgumentPurpose, ExternalName, InstBuilder, Signature, TrapCode},
     isa::{CallConv, TargetIsa},
     settings,
 };
 use cranelift_entity::PrimaryMap;
+use cranelift_frontend::FunctionBuilder;
 
 use target_lexicon::Architecture;
 use wasmtime_environ::{
@@ -48,8 +49,22 @@ mod trap;
 
 use self::compiler::Compiler;
 
+/// Implementation limit on the number of (non-default) targets in a
+/// `br_table`.
+///
+/// The Wasm spec allows implementation-defined limits, and this
+/// matches the limit that V8 and SpiderMonkey impose (2^16 -
+/// 16).
+///
+/// wasmparser checks implementation limits during validation, but
+/// this is not a spec'd implementation limit, just a de-facto one.
+///
+/// FIXME: we should put this limit in wasmparser (and then remove the
+/// checks at this level).
+pub const MAX_BR_TABLE_TARGETS: u32 = 65520;
+
 const TRAP_INTERNAL_ASSERT: TrapCode = TrapCode::unwrap_user(1);
-const TRAP_GC_HEAP_CORRUPT: TrapCode = TrapCode::unwrap_user(2);
+pub const TRAP_GC_HEAP_CORRUPT: TrapCode = TrapCode::unwrap_user(2);
 const TRAP_OFFSET: u8 = 3;
 pub const TRAP_CANNOT_LEAVE_COMPONENT: TrapCode =
     TrapCode::unwrap_user(Trap::CannotLeaveComponent as u8 + TRAP_OFFSET);
@@ -77,6 +92,16 @@ pub const TRAP_CAST_FAILURE: TrapCode =
     TrapCode::unwrap_user(Trap::CastFailure as u8 + TRAP_OFFSET);
 pub const TRAP_UNCAUGHT_EXCEPTION: TrapCode =
     TrapCode::unwrap_user(Trap::UncaughtException as u8 + TRAP_OFFSET);
+
+/// The CLIF trap code for a Wasmtime trap code.
+///
+/// This is the inverse of `clif_trap_to_env_trap`'s fallback arm, and is what
+/// all of the `TRAP_*` constants above compute for their particular trap. Use
+/// it for traps that don't have a constant above, e.g. the trap named by a
+/// fused adapter's `trap` intrinsic.
+const fn env_trap_to_clif_trap(trap: Trap) -> TrapCode {
+    TrapCode::unwrap_user(trap as u8 + TRAP_OFFSET)
+}
 
 /// Creates a new cranelift `Signature` with no wasm params/results for the
 /// given calling convention.
@@ -131,6 +156,26 @@ fn unbarriered_load_type_at_offset(
 ) -> ir::Value {
     let ir_ty = value_type(isa, ty);
     pos.ins().load(ir_ty, flags, base, offset)
+}
+
+/// Casts `val`, an `i64` if `is64` and an `i32` otherwise, to `pointer_type`.
+fn cast_to_pointer(
+    builder: &mut FunctionBuilder<'_>,
+    pointer_type: ir::Type,
+    val: ir::Value,
+    val_is_64: bool,
+) -> ir::Value {
+    debug_assert!(pointer_type == ir::types::I32 || pointer_type == ir::types::I64);
+    let pointer_is_64 = pointer_type == ir::types::I64;
+    if val_is_64 == pointer_is_64 {
+        val
+    } else if !val_is_64 {
+        assert!(pointer_is_64);
+        builder.ins().uextend(pointer_type, val)
+    } else {
+        assert!(!pointer_is_64);
+        builder.ins().ireduce(pointer_type, val)
+    }
 }
 
 /// Returns the corresponding cranelift type for the provided wasm type.
@@ -296,21 +341,21 @@ fn clif_trap_to_env_trap(trap: ir::TrapCode, tunables: &Tunables) -> Option<Comp
 /// Converts machine relocations to relocation information
 /// to perform.
 fn mach_reloc_to_reloc(
-    reloc: &FinalizedMachReloc,
+    reloc: &MachReloc,
     name_map: &PrimaryMap<ir::UserExternalNameRef, ir::UserExternalName>,
 ) -> Relocation {
-    let &FinalizedMachReloc {
+    let &MachReloc {
         offset,
         kind,
         ref target,
         addend,
     } = reloc;
     let reloc_target = match *target {
-        FinalizedRelocTarget::ExternalName(ExternalName::User(user_func_ref)) => {
+        RelocTarget::ExternalName(ExternalName::User(user_func_ref)) => {
             let name = &name_map[user_func_ref];
             FuncKey::from_raw_parts(name.namespace, name.index)
         }
-        FinalizedRelocTarget::ExternalName(ExternalName::LibCall(libcall)) => {
+        RelocTarget::ExternalName(ExternalName::LibCall(libcall)) => {
             // We should have avoided any code that needs this style of libcalls
             // in the Wasm-to-Cranelift translator.
             panic!("unexpected libcall {libcall:?}");

@@ -2,10 +2,19 @@ use crate::component::func::{LiftContext, LowerContext};
 use crate::component::matching::InstanceType;
 use crate::component::{ComponentType, Lift, Lower, RuntimeInstance, Val};
 use crate::store::StoreOpaque;
+use crate::vm::VMScope;
+use crate::vm::component::CurrentScope;
 use crate::{Result, bail, error::format_err};
 use core::convert::Infallible;
 use core::mem::MaybeUninit;
 use wasmtime_environ::component::{CanonicalAbiInfo, InterfaceType};
+
+/// Represents a "task group" containing the "root" task of a host->guest call,
+/// plus any subtasks transitively created by that task.
+#[derive(Copy, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
+pub struct TaskGroupId;
+
+pub(crate) type EnteredHostTask = ();
 
 fn should_have_failed_validation<T>(what: &str) -> Result<T> {
     // This should be unreachable; if we trap here, it indicates a
@@ -151,7 +160,6 @@ unsafe impl Lower for StreamAny {
 impl StoreOpaque {
     pub(crate) fn enter_guest_sync_call(
         &mut self,
-        _guest_caller: Option<RuntimeInstance>,
         _callee_async: bool,
         _callee: RuntimeInstance,
     ) -> Result<()> {
@@ -166,23 +174,17 @@ impl StoreOpaque {
         self.enter_call_not_concurrent()
     }
 
-    pub(crate) fn host_task_reenter_caller(&mut self) -> Result<()> {
-        Ok(())
-    }
-
-    pub(crate) fn host_task_delete(&mut self, (): ()) -> Result<()> {
+    pub(crate) fn host_task_delete(&mut self, (): (), (): ()) -> Result<()> {
         Ok(self.exit_call_not_concurrent())
     }
 
-    pub(crate) fn check_blocking(&mut self) -> crate::Result<()> {
+    pub(crate) fn current_materialized_host_task(&mut self) -> Result<()> {
         Ok(())
     }
 
-    pub(crate) fn may_enter(&mut self, _instance: RuntimeInstance) -> Result<bool> {
-        Ok(!self.trapped())
-    }
-
-    pub(crate) fn current_scope_id(&mut self) -> Result<Option<u32>> {
-        self.current_scope_id_not_concurrent()
+    pub(crate) fn current_scope(&mut self) -> Result<Option<CurrentScope>> {
+        Ok(self
+            .current_scope_id_not_concurrent()?
+            .map(|id| CurrentScope::Id(VMScope::id(id))))
     }
 }

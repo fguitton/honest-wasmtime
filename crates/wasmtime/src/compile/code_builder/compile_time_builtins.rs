@@ -1,5 +1,146 @@
 use super::*;
 use crate::ToWasmtimeResult as _;
+use wasm_compose::graph::{CompositionGraph, EncodeOptions, ImportIndex, InstanceId};
+
+/// Returns the instance imports of `component`, in declaration order.
+fn instance_imports<'c>(
+    component: &'c wasm_compose::graph::Component<'_>,
+) -> impl Iterator<Item = (ImportIndex, &'c str)> {
+    component.imports().filter_map(|(index, name, ty)| {
+        matches!(ty, wasmparser::ComponentTypeRef::Instance(_)).then_some((index, name))
+    })
+}
+
+/// A composition of the main Wasm with compile-time builtins.
+struct Composition<'b> {
+    builtins: &'b HashMap<Cow<'b, str>, Cow<'b, [u8]>>,
+    validator: wasmparser::Validator,
+    graph: CompositionGraph<'b>,
+    /// The builtins instantiated so far.
+    instances: Vec<(&'b str, InstanceId)>,
+    /// The builtins whose imports are being connected, outermost first.
+    stack: Vec<&'b str>,
+}
+
+impl<'b> Composition<'b> {
+    /// Connects each instance import of `target` that names a builtin to that
+    /// builtin, in declaration order, so the output is deterministic.
+    fn connect_builtins(&mut self, target: InstanceId) -> Result<()> {
+        // Look up the builtins first, since instantiating them needs the graph
+        // mutably.
+        let (_, component) = self.graph.get_component_of_instance(target).unwrap();
+        let builtins = self.builtins;
+        let imports: Vec<(ImportIndex, &'b str)> = instance_imports(component)
+            .filter_map(|(import, name)| Some((import, &**builtins.get_key_value(name)?.0)))
+            .collect();
+
+        for (import, name) in imports {
+            let source = self.instantiate(name)?;
+
+            // If the builtin exports an instance named after the import, use
+            // that instead of the builtin's instance itself.
+            let (_, source_component) = self.graph.get_component_of_instance(source).unwrap();
+            let export = source_component
+                .export_by_name(name)
+                .filter(|(_, kind, _)| *kind == wasmparser::ComponentExternalKind::Instance)
+                .map(|(index, _, _)| index);
+
+            // wasm-compose's errors name the import but not the importer, which
+            // is the builtin on top of the stack, if any.
+            self.graph
+                .connect(source, export, target, import)
+                .to_wasmtime_result()
+                .with_context(|| match self.stack.last() {
+                    Some(importer) => format!(
+                        "failed to link compile-time builtin `{name}` into compile-time \
+                         builtin `{importer}`"
+                    ),
+                    None => {
+                        format!("failed to link compile-time builtin `{name}` into the main Wasm")
+                    }
+                })?;
+        }
+
+        Ok(())
+    }
+
+    /// Returns the instance of the builtin `name`, instantiating it and
+    /// connecting its builtin imports the first time.
+    fn instantiate(&mut self, name: &'b str) -> Result<InstanceId> {
+        // wasm-compose would only report a cycle by label, so name the
+        // builtins here.
+        if let Some(start) = self.stack.iter().position(|&builtin| builtin == name) {
+            let cycle: Vec<String> = self.stack[start..]
+                .iter()
+                .chain([&name])
+                .map(|builtin| format!("`{builtin}`"))
+                .collect();
+            bail!(
+                "compile-time builtins form an import cycle: {}",
+                cycle.join(" -> ")
+            );
+        }
+
+        if let Some(&(_, instance)) = self.instances.iter().find(|&&(builtin, _)| builtin == name) {
+            return Ok(instance);
+        }
+
+        // Graph labels must be unique and valid but aren't encoded, so number
+        // them rather than reuse import names, which could clash with `main`.
+        let label = format!("builtin{}", self.instances.len());
+
+        // wasm-compose's errors use the label, so name the builtin here.
+        let component = wasm_compose::graph::Component::from_bytes(
+            &mut self.validator,
+            label,
+            &*self.builtins[name],
+        )
+        .to_wasmtime_result()
+        .with_context(|| format!("invalid compile-time builtin `{name}`"))?;
+        let component = self.graph.add_component(component).to_wasmtime_result()?;
+        let instance = self.graph.instantiate(component).to_wasmtime_result()?;
+        self.instances.push((name, instance));
+
+        self.stack.push(name);
+        self.connect_builtins(instance)?;
+        self.stack.pop();
+
+        Ok(instance)
+    }
+}
+
+/// Composes `main_wasm` with the compile-time builtins it imports, directly or
+/// through other builtins. Other imports, such as the unsafe intrinsics,
+/// remain imports, merged by name.
+fn compose<'b>(
+    main_wasm: &'b [u8],
+    builtins: &'b HashMap<Cow<'b, str>, Cow<'b, [u8]>>,
+    features: wasmparser::WasmFeatures,
+) -> Result<Vec<u8>> {
+    let mut composition = Composition {
+        builtins,
+        validator: wasmparser::Validator::new_with_features(features),
+        graph: CompositionGraph::new(),
+        instances: Vec::new(),
+        stack: Vec::new(),
+    };
+
+    let main =
+        wasm_compose::graph::Component::from_bytes(&mut composition.validator, "main", main_wasm)
+            .to_wasmtime_result()?;
+    let main = composition.graph.add_component(main).to_wasmtime_result()?;
+    let main = composition.graph.instantiate(main).to_wasmtime_result()?;
+    composition.connect_builtins(main)?;
+
+    composition
+        .graph
+        .encode(EncodeOptions {
+            define_components: true,
+            export: Some(main),
+            validate: false,
+        })
+        .to_wasmtime_result()
+}
 
 impl<'a> CodeBuilder<'a> {
     pub(crate) fn get_compile_time_builtins(&self) -> &HashMap<Cow<'a, str>, Cow<'a, [u8]>> {
@@ -15,48 +156,22 @@ impl<'a> CodeBuilder<'a> {
         }
 
         let imports = self.check_imports_for_compile_time_builtins(&main_wasm)?;
-        if imports.is_empty() {
+        let builtins = self.get_compile_time_builtins();
+
+        // Nothing to compose if the main Wasm imports none of the builtins.
+        if !imports.iter().any(|import| builtins.contains_key(*import)) {
             drop(imports);
             return Ok(main_wasm.into());
         }
 
-        let tempdir = tempfile::TempDir::new().context("failed to create a temporary directory")?;
-        let deps = tempdir.path().join("_deps");
-        std::fs::create_dir(&deps)
-            .with_context(|| format!("failed to create directory: {}", deps.display()))?;
-
-        let main_wasm_path = tempdir.path().join("_main.wasm");
-        std::fs::write(&main_wasm_path, &main_wasm)
-            .with_context(|| format!("failed to write to file: {}", main_wasm_path.display()))?;
-
-        let mut config = wasm_compose::config::Config::default();
-        for (name, bytes) in self.get_compile_time_builtins() {
-            let name: &str = &*name;
-            if !imports.contains(&name) {
-                continue;
-            }
-
-            let mut path = deps.join(Path::new(name));
-            path.set_extension("wasm");
-
-            std::fs::write(&path, &bytes)
-                .with_context(|| format!("failed to write to file: {}", path.display()))?;
-
-            config
-                .dependencies
-                .insert(name.to_string(), wasm_compose::config::Dependency { path });
-        }
-
-        let composer = wasm_compose::composer::ComponentComposer::new(&main_wasm_path, &config);
-        let composed = composer.compose().to_wasmtime_result()?;
-        Ok(composed.into())
+        Ok(compose(main_wasm, builtins, self.engine.features())?.into())
     }
 
     /// Check that the main Wasm doesn't import unsafe intrinsics, keeping the
     /// TCB to just the compile-time builtins' implementation.
     ///
-    /// Returns the Wasm's top-level instance imports for `wasm-compose`
-    /// configuration.
+    /// Returns the Wasm's top-level instance imports, so that composition can
+    /// be skipped when none of them is a compile-time builtin.
     fn check_imports_for_compile_time_builtins<'b>(
         &self,
         main_wasm: &'b [u8],
@@ -124,6 +239,11 @@ impl<'a> CodeBuilder<'a> {
     ///   [trusted compute base]), and
     ///
     /// * is linked into guest Wasm programs at compile-time.
+    ///
+    /// Compile-time builtins may import other compile-time builtins, but not
+    /// in a cycle. Wasmtime links in every builtin that the main Wasm imports,
+    /// directly or through other builtins. It instantiates each builtin once,
+    /// and every import with the builtin's name shares that instance.
     ///
     /// Any imports satisfied by a compile-time builtin during compilation will
     /// not show up in the resulting component's

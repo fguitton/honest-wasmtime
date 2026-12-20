@@ -69,6 +69,25 @@ for older release notes.
 For maintainers, performing a release is [documented
 here](./contributing-release-process.md#releasing-a-major-version).
 
+## Release Candidates
+
+When a release branch is created on the 5th of the month, `X.0.0-rc.1` is
+published to crates.io and as a GitHub pre-release. Additional candidates may be
+published as `-rc.2`, `-rc.3`, and so on if changes land on the release branch
+that are worth testing before release day. Embedders of Wasmtime can use these
+published pre-release versions to provide feedback on release candidates.
+
+Release candidates come with no support or stability guarantees:
+
+* They receive no security advisories, and will not be listed as affected
+  versions in advisories for the releases they precede.
+* They should never be a permanent dependency of anything. Treat a release
+  candidate exactly as you would treat a `git` dependency on an arbitrary commit
+  of a release branch.
+
+Note also that the `main` branch permanently carries a `-dev` version which is
+never published anywhere.
+
 ## Version Support
 
 Wasmtime major version releases are of one of two categories:
@@ -105,6 +124,10 @@ for:
 
 Patch releases are guaranteed to maintain API and behavior
 backwards-compatibility and are intended to be trivial for users to upgrade to.
+Note, however, that precompiled `*.cwasm` artifacts (e.g. from `wasmtime
+compile`, `Module::serialize`, or `Engine::precompile_module`) are tied to the
+exact Wasmtime version, including the patch version, that produced them. Such
+artifacts must be recompiled when upgrading to a new patch release.
 
 The Wasmtime project guarantees backports and patch releases will be made for
 any discovered security issue. Other bug fixes are done on a best-effort basis

@@ -12,8 +12,6 @@ workspace = true
 
 [dependencies]
 futures = { workspace = true, features = ['async-await'] }
-env_logger = { workspace = true }
-tempfile = { workspace = true }
 tokio = { workspace = true, features = [
   "fs",
   "process",
@@ -21,7 +19,6 @@ tokio = { workspace = true, features = [
   "rt-multi-thread",
   "time",
 ] }
-wasmparser = { workspace = true }
 wasmtime = { workspace = true, features = [
   "default",
   "anyhow",
@@ -32,7 +29,9 @@ wasmtime = { workspace = true, features = [
 wasmtime-wasi = { workspace = true }
 
 [dev-dependencies]
+env_logger = { workspace = true }
 wasm-compose = { workspace = true }
 test-programs-artifacts = { workspace = true }
 bytes = { workspace = true }
 once_cell = { version = "1.12.0" }
+tempfile = { workspace = true }

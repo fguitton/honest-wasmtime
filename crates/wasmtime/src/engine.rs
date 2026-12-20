@@ -5,7 +5,7 @@ pub use crate::runtime::code_memory::CustomCodeMemory;
 use crate::runtime::type_registry::TypeRegistry;
 #[cfg(feature = "runtime")]
 use crate::runtime::vm::{GcRuntime, ModuleRuntimeInfo};
-use crate::{Config, RRConfig};
+use crate::{Config, RrConfig};
 use alloc::sync::Arc;
 use core::ptr::NonNull;
 #[cfg(target_has_atomic = "64")]
@@ -46,6 +46,24 @@ pub(crate) use serialization::VERSION as ARTIFACT_VERSION;
 #[derive(Clone)]
 pub struct Engine {
     inner: Arc<EngineInner>,
+}
+
+// These impls are strictly not necessary but they're currently serving the
+// purpose of the reducing the recursion limit necessary to prove
+// types/futures/etc are `Send` in Wasmtime. This is related to
+// rust-lang/rust#159228.
+//
+// SAFETY: we're re-stating what rustc itself is already going to infer. The
+// `_assert_send_sync` function beneath this is intended to serve as a
+// double-assertion that this actually holds.
+unsafe impl Send for Engine {}
+unsafe impl Sync for Engine {}
+
+fn _assert_send_sync(e: &Engine) {
+    fn _assert<T: Send + Sync>(_: &T) {}
+    let Engine { inner } = e;
+    _assert(e);
+    _assert(inner);
 }
 
 struct EngineInner {
@@ -273,25 +291,13 @@ impl Engine {
     /// Returns whether the engine is configured to support execution recording
     #[inline]
     pub fn is_recording(&self) -> bool {
-        match self.config().rr_config {
-            #[cfg(feature = "rr")]
-            RRConfig::Recording => true,
-            #[cfg(feature = "rr")]
-            RRConfig::Replaying => false,
-            RRConfig::None => false,
-        }
+        self.tunables().rr == Some(RrConfig::Recording)
     }
 
     /// Returns whether the engine is configured to support execution replaying
     #[inline]
     pub fn is_replaying(&self) -> bool {
-        match self.config().rr_config {
-            #[cfg(feature = "rr")]
-            RRConfig::Replaying => true,
-            #[cfg(feature = "rr")]
-            RRConfig::Recording => false,
-            RRConfig::None => false,
-        }
+        self.tunables().rr == Some(RrConfig::Replaying)
     }
 
     /// Detects whether the bytes provided are a precompiled object produced by
@@ -392,6 +398,13 @@ impl Engine {
         if !cfg!(has_native_signals) && self.tunables().signals_based_traps {
             return Err("signals-based-traps disabled at compile time -- cannot be enabled".into());
         }
+
+        if self.tunables().mmu_interruption {
+            if !cfg!(has_mmu_interruption_runtime) {
+                return Err("MMU interruption runtime support was disabled at compile time".into());
+            }
+        }
+
         if !cfg!(has_virtual_memory) && self.tunables().memory_init_cow {
             return Err("virtual memory disabled at compile time -- cannot enable CoW".into());
         }
@@ -412,6 +425,12 @@ incompatible with Cranelift and Wasmtime -- use \
 information about this check\
 "
             .into());
+        }
+
+        // Use of asan compatible codegen required in an asan build, optional
+        // otherwise.
+        if cfg!(asan) && !self.tunables().asan_stack_switching {
+            return Err("asan enabled at compile time: asan stack switching required".into());
         }
 
         Ok(())
@@ -518,6 +537,7 @@ information about this check\
             | "probestack_size_log2" // probestack above asserted disabled
             | "regalloc" // shouldn't change semantics
             | "enable_incremental_compilation_cache_checks" // shouldn't change semantics
+            | "separate_constant_pool" // shouldn't change semantics
             | "enable_atomics" => return Ok(()),
 
             // Everything else is unknown and needs to be added somewhere to
@@ -583,6 +603,7 @@ information about this check\
             "has_pauth" => "paca",
             "has_fp16" => "fp16",
             "has_dotprod" => "dotprod",
+            "has_i8mm" => "i8mm",
 
             // aarch64 features which don't need detection
             // No effect on its own.
@@ -596,6 +617,10 @@ information about this check\
             // is safe to enable it regardless of whether the host supports it
             // or not.
             "use_bti" => return Ok(()),
+            // `CSDB` is encoded in the hint space, so CPUs that don't
+            // implement it run it as a `NOP`, and it is safe to enable
+            // regardless of the host.
+            "use_csdb" => return Ok(()),
 
             // s390x features to detect
             "has_vxrs_ext2" => "vxrs_ext2",
@@ -613,6 +638,7 @@ information about this check\
             "has_avx" => "avx",
             "has_avx2" => "avx2",
             "has_fma" => "fma",
+            "has_avx_vnni" => "avxvnni",
             "has_bmi1" => "bmi1",
             "has_bmi2" => "bmi2",
             "has_avx512bitalg" => "avx512bitalg",
@@ -620,6 +646,7 @@ information about this check\
             "has_avx512f" => "avx512f",
             "has_avx512vl" => "avx512vl",
             "has_avx512vbmi" => "avx512vbmi",
+            "has_avx512vnni" => "avx512vnni",
             "has_lzcnt" => "lzcnt",
 
             // pulley features
@@ -797,6 +824,52 @@ impl Engine {
     #[cfg(feature = "pooling-allocator")]
     pub fn pooling_allocator_metrics(&self) -> Option<crate::vm::PoolingAllocatorMetrics> {
         crate::runtime::vm::PoolingAllocatorMetrics::new(self)
+    }
+
+    /// Releases memory the pooling allocator is keeping resident for slots
+    /// that are not currently in use, returning how many bytes were released.
+    ///
+    /// [`PoolingAllocationConfig::linear_memory_keep_resident`] keeps memory
+    /// resident after an instance slot is freed, in order to enable faster
+    /// instantiation on the next use of the same module. This increases
+    /// resident memory size. If an embedder knows that load has decreased and
+    /// wishes to free up memory, it might wish to purge these "warm slots".
+    ///
+    /// This method releases all resident memory held by warm but unused
+    /// slots. The tradeoff is that the next instantiation of any given module
+    /// may be slower, because no cached memory mappings are present anymore.
+    ///
+    /// Note that while this method is running the warm slots it is releasing
+    /// are unavailable for allocation. Instantiations running concurrently
+    /// with this method may therefore fail with a "maximum concurrent limit
+    /// reached" error, even if few instances are live, when the pool's other
+    /// free slots are exhausted.
+    ///
+    /// Returns 0 if this engine is not using the pooling allocator, or if
+    /// nothing was resident to release.
+    ///
+    /// [`PoolingAllocationConfig::linear_memory_keep_resident`]: crate::PoolingAllocationConfig::linear_memory_keep_resident
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// # use wasmtime::{Config, Engine, InstanceAllocationStrategy};
+    /// # fn main() -> wasmtime::Result<()> {
+    /// let mut config = Config::new();
+    /// config.allocation_strategy(InstanceAllocationStrategy::pooling());
+    /// let engine = Engine::new(&config)?;
+    ///
+    /// // ... once the embedder knows load has decreased ...
+    /// let _bytes = engine.release_idle_pool_memory();
+    /// # Ok(())
+    /// # }
+    /// ```
+    #[cfg(feature = "pooling-allocator")]
+    pub fn release_idle_pool_memory(&self) -> usize {
+        match self.allocator().as_pooling() {
+            Some(pool) => pool.release_resident_unused_memory(),
+            None => 0,
+        }
     }
 
     pub(crate) fn allocator(&self) -> &dyn crate::runtime::vm::InstanceAllocator {

@@ -20,10 +20,10 @@
 ;;       movq    %rbp, %rcx
 ;;       movq    8(%rsi), %rax
 ;;       movq    %rsi, %rbx
-;;       movq    %rcx, 0x30(%rax)
+;;       movq    %rcx, 0x28(%rax)
 ;;       movq    %rbp, %rcx
 ;;       movq    8(%rcx), %rcx
-;;       movq    %rcx, 0x38(%rax)
+;;       movq    %rcx, 0x30(%rax)
 ;;       movl    0x20(%rdi), %eax
 ;;       testl   %eax, %eax
 ;;       je      0x13b
@@ -44,7 +44,7 @@
 ;;       retq
 ;;  126: movq    %rbx, %rsi
 ;;  129: movq    0x10(%rsi), %rax
-;;  12d: movq    0x148(%rax), %rax
+;;  12d: movq    0x140(%rax), %rax
 ;;  134: movq    %rbx, %rdi
 ;;  137: callq   *%rax
 ;;  139: ud2

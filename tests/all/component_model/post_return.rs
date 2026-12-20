@@ -55,7 +55,7 @@ async fn invoke_post_return(style: ApiStyle, typed: bool) -> Result<()> {
             (func (export "thunk")
                 (canon lift
                     (core func $i "thunk")
-                    (post-return (func $i "post-return"))
+                    (post-return (core func $i "post-return"))
                 )
             )
         )
@@ -125,16 +125,16 @@ fn post_return_all_types() -> Result<()> {
             )
             (core instance $i (instantiate $m))
             (func (export "i32") (result u32)
-                (canon lift (core func $i "i32") (post-return (func $i "post-i32")))
+                (canon lift (core func $i "i32") (post-return (core func $i "post-i32")))
             )
             (func (export "i64") (result u64)
-                (canon lift (core func $i "i64") (post-return (func $i "post-i64")))
+                (canon lift (core func $i "i64") (post-return (core func $i "post-i64")))
             )
             (func (export "f32") (result float32)
-                (canon lift (core func $i "f32") (post-return (func $i "post-f32")))
+                (canon lift (core func $i "f32") (post-return (core func $i "post-f32")))
             )
             (func (export "f64") (result float64)
-                (canon lift (core func $i "f64") (post-return (func $i "post-f64")))
+                (canon lift (core func $i "f64") (post-return (core func $i "post-f64")))
             )
         )
     "#;
@@ -183,8 +183,8 @@ fn post_return_string() -> Result<()> {
             (func (export "get") (result string)
                 (canon lift
                     (core func $i "get")
-                    (post-return (func $i "post"))
-                    (memory $i "memory")
+                    (post-return (core func $i "post"))
+                    (memory (core memory $i "memory"))
                 )
             )
         )
@@ -197,41 +197,6 @@ fn post_return_string() -> Result<()> {
     let get = instance.get_typed_func::<(), (WasmStr,)>(&mut store, "get")?;
     let s = get.call(&mut store, ())?.0;
     assert_eq!(s.to_str(&store)?, "hello world");
-
-    Ok(())
-}
-
-#[test]
-fn trap_in_post_return_poisons_instance() -> Result<()> {
-    let component = r#"
-        (component
-            (core module $m
-                (func (export "f"))
-                (func (export "post") unreachable)
-            )
-            (core instance $i (instantiate $m))
-            (func (export "f")
-                (canon lift
-                    (core func $i "f")
-                    (post-return (func $i "post"))
-                )
-            )
-        )
-    "#;
-
-    let engine = super::engine();
-    let component = Component::new(&engine, component)?;
-    let mut store = Store::new(&engine, ());
-    let instance = Linker::new(&engine).instantiate(&mut store, &component)?;
-    let f = instance.get_typed_func::<(), ()>(&mut store, "f")?;
-    let trap = f.call(&mut store, ()).unwrap_err().downcast::<Trap>()?;
-    assert_eq!(trap, Trap::UnreachableCodeReached);
-    let err = f.call(&mut store, ()).unwrap_err();
-    assert_eq!(
-        err.downcast_ref(),
-        Some(&Trap::CannotEnterComponent),
-        "{err}",
-    );
 
     Ok(())
 }

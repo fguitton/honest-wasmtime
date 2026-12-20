@@ -18,6 +18,10 @@
 (rule 0 (lower_cond val @ (value_type (fits_in_32 _))) (Cond.If32 (zext32 val)))
 (rule 1 (lower_cond val @ (value_type $I64))
   (Cond.IfXneq64I32 val 0))
+(rule 1 (lower_cond val @ (value_type $I128))
+  (Cond.IfXneq64I32 (pulley_xbor64 (value_regs_get val 0)
+                                   (value_regs_get val 1))
+                    0))
 
 ;; Peel away explicit `uextend` values to take a look at the inner value.
 (rule 2 (lower_cond (uextend _ val)) (lower_cond val))
@@ -133,7 +137,16 @@
 
 ;;;; Rules for `get_return_address` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 
-(rule (lower (get_return_address _)) (pulley_xmov_lr))
+;; Note that `lr` can't be read directly here as it's only guaranteed to hold
+;; the return address in the prologue. Instead load the return address from the
+;; frame record, which `push_frame` places just above the saved `fp`, and whose
+;; presence is guaranteed by `preserve_frame_pointers`.
+(rule (lower (has_type $I64 (get_return_address _)))
+      (if (preserve_frame_pointers))
+      (pulley_xload (Amode.RegOffset (pulley_xmov_fp) 8) $I64 (mem_flags_trusted_data)))
+(rule (lower (has_type $I32 (get_return_address _)))
+      (if (preserve_frame_pointers))
+      (pulley_xload (Amode.RegOffset (pulley_xmov_fp) 4) $I32 (mem_flags_trusted_data)))
 
 ;;;; Rules for `return` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 
@@ -495,16 +508,16 @@
 ;;;; Rules for `ishl` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 
 (rule (lower (ishl $I8 a b))
-  (pulley_xshl32 a (pulley_xband32_s8 b 7)))
+  (pulley_xshl32 a (pulley_xband32_s8 (lo_xreg b) 7)))
 
 (rule (lower (ishl $I16 a b))
-  (pulley_xshl32 a (pulley_xband32_s8 b 15)))
+  (pulley_xshl32 a (pulley_xband32_s8 (lo_xreg b) 15)))
 
 (rule (lower (ishl $I32 a b))
-  (pulley_xshl32 a b))
+  (pulley_xshl32 a (lo_xreg b)))
 
 (rule (lower (ishl $I64 a b))
-  (pulley_xshl64 a b))
+  (pulley_xshl64 a (lo_xreg b)))
 
 ;; Special-case constant shift amounts.
 (rule 1 (lower (ishl $I32 a b))
@@ -516,10 +529,10 @@
 
 ;; vector shifts
 
-(rule (lower (ishl $I8X16 a b)) (pulley_vshli8x16 a b))
-(rule (lower (ishl $I16X8 a b)) (pulley_vshli16x8 a b))
-(rule (lower (ishl $I32X4 a b)) (pulley_vshli32x4 a b))
-(rule (lower (ishl $I64X2 a b)) (pulley_vshli64x2 a b))
+(rule (lower (ishl $I8X16 a b)) (pulley_vshli8x16 a (lo_xreg b)))
+(rule (lower (ishl $I16X8 a b)) (pulley_vshli16x8 a (lo_xreg b)))
+(rule (lower (ishl $I32X4 a b)) (pulley_vshli32x4 a (lo_xreg b)))
+(rule (lower (ishl $I64X2 a b)) (pulley_vshli64x2 a (lo_xreg b)))
 
 ;; Helper to extract a constant from `Value`, mask it to 6 bits, and then make a
 ;; `U6`.
@@ -534,16 +547,16 @@
 ;;;; Rules for `ushr` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 
 (rule (lower (ushr $I8 a b))
-  (pulley_xshr32_u (zext32 a) (pulley_xband32_s8 b 7)))
+  (pulley_xshr32_u (zext32 a) (pulley_xband32_s8 (lo_xreg b) 7)))
 
 (rule (lower (ushr $I16 a b))
-  (pulley_xshr32_u (zext32 a) (pulley_xband32_s8 b 15)))
+  (pulley_xshr32_u (zext32 a) (pulley_xband32_s8 (lo_xreg b) 15)))
 
 (rule (lower (ushr $I32 a b))
-  (pulley_xshr32_u a b))
+  (pulley_xshr32_u a (lo_xreg b)))
 
 (rule (lower (ushr $I64 a b))
-  (pulley_xshr64_u a b))
+  (pulley_xshr64_u a (lo_xreg b)))
 
 ;; Special-case constant shift amounts.
 (rule 1 (lower (ushr $I32 a b))
@@ -555,24 +568,24 @@
 
 ;; vector shifts
 
-(rule (lower (ushr $I8X16 a b)) (pulley_vshri8x16_u a b))
-(rule (lower (ushr $I16X8 a b)) (pulley_vshri16x8_u a b))
-(rule (lower (ushr $I32X4 a b)) (pulley_vshri32x4_u a b))
-(rule (lower (ushr $I64X2 a b)) (pulley_vshri64x2_u a b))
+(rule (lower (ushr $I8X16 a b)) (pulley_vshri8x16_u a (lo_xreg b)))
+(rule (lower (ushr $I16X8 a b)) (pulley_vshri16x8_u a (lo_xreg b)))
+(rule (lower (ushr $I32X4 a b)) (pulley_vshri32x4_u a (lo_xreg b)))
+(rule (lower (ushr $I64X2 a b)) (pulley_vshri64x2_u a (lo_xreg b)))
 
 ;;;; Rules for `sshr` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 
 (rule (lower (sshr $I8 a b))
-  (pulley_xshr32_u (sext32 a) (pulley_xband32_s8 b 7)))
+  (pulley_xshr32_u (sext32 a) (pulley_xband32_s8 (lo_xreg b) 7)))
 
 (rule (lower (sshr $I16 a b))
-  (pulley_xshr32_u (sext32 a) (pulley_xband32_s8 b 15)))
+  (pulley_xshr32_u (sext32 a) (pulley_xband32_s8 (lo_xreg b) 15)))
 
 (rule (lower (sshr $I32 a b))
-  (pulley_xshr32_s a b))
+  (pulley_xshr32_s a (lo_xreg b)))
 
 (rule (lower (sshr $I64 a b))
-  (pulley_xshr64_s a b))
+  (pulley_xshr64_s a (lo_xreg b)))
 
 ;; Special-case constant shift amounts.
 (rule 1 (lower (sshr $I32 a b))
@@ -584,10 +597,10 @@
 
 ;; vector shifts
 
-(rule (lower (sshr $I8X16 a b)) (pulley_vshri8x16_s a b))
-(rule (lower (sshr $I16X8 a b)) (pulley_vshri16x8_s a b))
-(rule (lower (sshr $I32X4 a b)) (pulley_vshri32x4_s a b))
-(rule (lower (sshr $I64X2 a b)) (pulley_vshri64x2_s a b))
+(rule (lower (sshr $I8X16 a b)) (pulley_vshri8x16_s a (lo_xreg b)))
+(rule (lower (sshr $I16X8 a b)) (pulley_vshri16x8_s a (lo_xreg b)))
+(rule (lower (sshr $I32X4 a b)) (pulley_vshri32x4_s a (lo_xreg b)))
+(rule (lower (sshr $I64X2 a b)) (pulley_vshri64x2_s a (lo_xreg b)))
 
 ;;;; Rules for `band` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 
@@ -727,13 +740,13 @@
 
 ;;;; Rules for `rotl` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 
-(rule (lower (rotl $I32 a b)) (pulley_xrotl32 a b))
-(rule (lower (rotl $I64 a b)) (pulley_xrotl64 a b))
+(rule (lower (rotl $I32 a b)) (pulley_xrotl32 a (lo_xreg b)))
+(rule (lower (rotl $I64 a b)) (pulley_xrotl64 a (lo_xreg b)))
 
 ;;;; Rules for `rotr` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 
-(rule (lower (rotr $I32 a b)) (pulley_xrotr32 a b))
-(rule (lower (rotr $I64 a b)) (pulley_xrotr64 a b))
+(rule (lower (rotr $I32 a b)) (pulley_xrotr32 a (lo_xreg b)))
+(rule (lower (rotr $I64 a b)) (pulley_xrotr64 a (lo_xreg b)))
 
 ;;;; Rules for `icmp` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 
@@ -968,8 +981,20 @@
 
 (rule 3 (lower (load $I128 (mem_flags_data flags) addr offset))
   (if-let offsetp8 (i32_checked_add offset 8))
-  (let ((lo XReg (pulley_xload (amode addr offset) $I64 flags))
-        (hi XReg (pulley_xload (amode addr offsetp8) $I64 flags)))
+  (emit_load_i128 flags addr offset offsetp8))
+
+;; The half at the lower address is the low half for little-endian and the high
+;; half for big-endian, matching `emit_store_i128` below.
+(decl emit_load_i128 (MemFlagsData Value Offset32 Offset32) ValueRegs)
+(rule 0 (emit_load_i128 flags addr off0 off8)
+  (if-let (Endianness.Little) (endianness flags))
+  (let ((lo XReg (gen_xload addr off0 flags $I64 (ExtKind.None)))
+        (hi XReg (gen_xload addr off8 flags $I64 (ExtKind.None))))
+    (value_regs lo hi)))
+(rule 1 (emit_load_i128 flags addr off0 off8)
+  (if-let (Endianness.Big) (endianness flags))
+  (let ((hi XReg (gen_xload addr off0 flags $I64 (ExtKind.None)))
+        (lo XReg (gen_xload addr off8 flags $I64 (ExtKind.None))))
     (value_regs lo hi)))
 
 (rule 0 (lower (uload8 (ty_int (fits_in_32 _)) (mem_flags_data flags) addr offset))
@@ -1276,25 +1301,38 @@
 ;; i128 stores
 
 (rule 3 (lower (store (mem_flags_data flags) src @ (value_type $I128) addr offset))
-  (let
-    ((src_regs ValueRegs src)
-      (src_lo XReg (value_regs_get src_regs 0))
-      (src_hi XReg (value_regs_get src_regs 1))
-      (addrp0 XReg addr)
-      (addrp8 Amode (Amode.RegOffset addrp0 8)))
-  (side_effect (emit_store_i128 flags src_lo src_hi (Amode.RegOffset addrp0 0) addrp8))))
+  (if-let offsetp8 (i32_checked_add offset 8))
+  (let ((src_regs ValueRegs src)
+        (src_lo XReg (value_regs_get src_regs 0))
+        (src_hi XReg (value_regs_get src_regs 1)))
+    (side_effect (emit_store_i128 flags src_lo src_hi addr offset offsetp8))))
 
 ;; Helper to handle big/little endian to determine which order the lo/hi
 ;; halves of the i128 are stored.
-(decl emit_store_i128 (MemFlagsData XReg XReg Amode Amode) SideEffectNoResult)
-(rule 0 (emit_store_i128 flags lo hi addrp0 addrp8)
+(decl emit_store_i128 (MemFlagsData XReg XReg Value Offset32 Offset32) SideEffectNoResult)
+(rule 0 (emit_store_i128 flags lo hi addr off0 off8)
   (if-let (Endianness.Little) (endianness flags))
-  (let ((_ InstOutput (side_effect (pulley_xstore addrp0 lo $I64 flags))))
-    (pulley_xstore addrp8 hi $I64 flags)))
-(rule 1 (emit_store_i128 flags lo hi addrp0 addrp8)
+  (let ((_ InstOutput (side_effect (gen_store_xreg64 lo addr off0 flags))))
+    (gen_store_xreg64 hi addr off8 flags)))
+(rule 1 (emit_store_i128 flags lo hi addr off0 off8)
   (if-let (Endianness.Big) (endianness flags))
-  (let ((_ InstOutput (side_effect (pulley_xstore addrp0 hi $I64 flags))))
-    (pulley_xstore addrp8 lo $I64 flags)))
+  (let ((_ InstOutput (side_effect (gen_store_xreg64 hi addr off0 flags))))
+    (gen_store_xreg64 lo addr off8 flags)))
+
+;; Store the 64-bit register `src` at `addr + offset`. This is `gen_store` for
+;; `$I64` when the value is already in a register, as for the halves of an `i128`.
+(decl gen_store_xreg64 (XReg Value Offset32 MemFlagsData) SideEffectNoResult)
+(rule 0 (gen_store_xreg64 src addr offset flags)
+  (if-let true (memflags_nontrapping flags))
+  (pulley_xstore (amode addr offset) src $I64 flags))
+(rule 1 (gen_store_xreg64 src addr offset flags)
+  (if-let code (memflags_trapping flags))
+  (if-let (Endianness.Little) (endianness flags))
+  (pulley_xstore64le_z (addrz addr offset) src code))
+(rule 1 (gen_store_xreg64 src addr offset flags)
+  (if-let code (memflags_trapping flags))
+  (if-let (Endianness.Big) (endianness flags))
+  (pulley_xstore64be_z (addrz addr offset) src code))
 
 ;; Helper function to store the first argument into the second argument. This
 ;; only stores up to the width of the `Type` specified, regardless of what the
@@ -1358,6 +1396,17 @@
 
 (rule (lower (stack_addr _ stack_slot offset))
       (lower_stack_addr stack_slot offset))
+
+;; An offset too large to fold into the stack slot's address computation is
+;; added separately.
+(rule 1 (lower (stack_addr $I32 stack_slot offset))
+      (if-let large_offset (abi_stackslot_large_offset stack_slot offset))
+      (pulley_xadd32 (lower_stack_addr stack_slot (i32_to_offset32 0))
+                     (imm large_offset)))
+(rule 1 (lower (stack_addr $I64 stack_slot offset))
+      (if-let large_offset (abi_stackslot_large_offset stack_slot offset))
+      (pulley_xadd64 (lower_stack_addr stack_slot (i32_to_offset32 0))
+                     (imm large_offset)))
 
 (decl lower_stack_addr (StackSlot Offset32) XReg)
 (rule (lower_stack_addr stack_slot offset)

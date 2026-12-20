@@ -4,8 +4,8 @@ use std::fmt::Debug;
 use std::future::Future;
 use std::pin::Pin;
 use std::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
-use std::time::Instant;
 use wasmtime::*;
+use wasmtime_bench_util::{self as bench, Timer};
 
 criterion_main!(benches);
 criterion_group!(benches, measure_execution_time);
@@ -17,6 +17,9 @@ fn measure_execution_time(c: &mut Criterion) {
 
     #[cfg(feature = "component-model")]
     component::measure_execution_time(c);
+
+    #[cfg(feature = "component-model-async")]
+    component_async::measure_execution_time(c);
 
     indirect::measure_execution_time(c);
 }
@@ -86,16 +89,24 @@ impl IsAsync {
     }
 }
 
-fn engines() -> Vec<(Engine, IsAsync)> {
+/// The number of memories in the pooling allocator. This needs to be limited to
+/// support running under valgrind.
+const POOL_SIZE: u32 = 2;
+
+fn engines(concurrency_support: bool) -> Vec<(Engine, IsAsync)> {
     let mut config = Config::new();
 
     #[cfg(feature = "component-model")]
     config.wasm_component_model(true);
 
+    #[cfg(feature = "component-model-async")]
+    config.concurrency_support(concurrency_support);
+
     let mut pool = PoolingAllocationConfig::default();
     if std::env::var("WASMTIME_TEST_FORCE_MPK").is_ok() {
         pool.memory_protection_keys(Enabled::Yes);
     }
+    pool.total_memories(POOL_SIZE);
 
     vec![
         (Engine::new(&config).unwrap(), IsAsync::No),
@@ -120,7 +131,7 @@ fn engines() -> Vec<(Engine, IsAsync)> {
 /// Benchmarks the overhead of calling WebAssembly from the host in various
 /// configurations.
 fn host_to_wasm(c: &mut Criterion) {
-    for (engine, is_async) in engines() {
+    for (engine, is_async) in engines(false) {
         let mut store = Store::new(&engine, ());
         let module = Module::new(
             &engine,
@@ -183,7 +194,7 @@ fn bench_host_to_wasm<Params, Results>(
         let typed = instance
             .get_typed_func::<Params, Results>(&mut *store, name)
             .unwrap();
-        b.iter(|| {
+        bench::iter(b, || {
             let results = if is_async.use_async() {
                 run_await(typed.call_async(&mut *store, typed_params)).unwrap()
             } else {
@@ -200,7 +211,7 @@ fn bench_host_to_wasm<Params, Results>(
         let params = typed_params.to_vals();
         let expected_results = typed_results.to_vals();
         let mut results = vec![Val::I32(0); expected_results.len()];
-        b.iter(|| {
+        bench::iter(b, || {
             if is_async.use_async() {
                 run_await(untyped.call_async(&mut *store, &params, &mut results)).unwrap();
             } else {
@@ -225,7 +236,7 @@ fn bench_host_to_wasm<Params, Results>(
         let params = typed_params.to_vals();
         let results = typed_results.to_vals();
         let mut space = vec![ValRaw::i32(0); params.len().max(results.len())];
-        b.iter(|| unsafe {
+        bench::iter(b, || unsafe {
             for (i, param) in params.iter().enumerate() {
                 space[i] = param.to_raw(&mut *store).unwrap();
             }
@@ -290,7 +301,7 @@ fn wasm_to_host(c: &mut Criterion) {
 
     )"#;
 
-    for (engine, is_async) in engines() {
+    for (engine, is_async) in engines(false) {
         let mut store = Store::new(&engine, ());
         let module = Module::new(&engine, module).unwrap();
 
@@ -438,13 +449,13 @@ fn wasm_to_host(c: &mut Criterion) {
                 .get_typed_func::<u64, ()>(&mut *store, "run-nop")
                 .unwrap();
             b.iter_custom(|iters| {
-                let start = Instant::now();
+                let start = Timer::start();
                 if is_async.use_async() {
                     run_await(run.call_async(&mut *store, iters)).unwrap();
                 } else {
                     run.call(&mut *store, iters).unwrap();
                 }
-                start.elapsed()
+                start.stop()
             })
         });
         group.bench_function(
@@ -454,13 +465,13 @@ fn wasm_to_host(c: &mut Criterion) {
                     .get_typed_func::<u64, ()>(&mut *store, "run-nop-params-and-results")
                     .unwrap();
                 b.iter_custom(|iters| {
-                    let start = Instant::now();
+                    let start = Timer::start();
                     if is_async.use_async() {
                         run_await(run.call_async(&mut *store, iters)).unwrap();
                     } else {
                         run.call(&mut *store, iters).unwrap();
                     }
-                    start.elapsed()
+                    start.stop()
                 })
             },
         );
@@ -589,8 +600,22 @@ mod component {
     tuples!(A B);
     tuples!(A B C);
 
+    fn engines() -> Vec<(String, Engine, IsAsync)> {
+        let mut result: Vec<_> = super::engines(false)
+            .into_iter()
+            .map(|(e, a)| ("no-concurrent".to_string(), e, a))
+            .collect();
+        #[cfg(feature = "component-model-async")]
+        result.extend(
+            super::engines(true)
+                .into_iter()
+                .map(|(e, a)| ("concurrent".to_string(), e, a)),
+        );
+        result
+    }
+
     fn host_to_wasm(c: &mut Criterion) {
-        for (engine, is_async) in engines() {
+        for (concurrent, engine, is_async) in engines() {
             let mut store = Store::new(&engine, ());
 
             let component = Component::new(
@@ -640,12 +665,12 @@ mod component {
             };
 
             // Bench once without any call hooks configured
-            let name = format!("{}/no-hook", is_async.desc());
+            let name = format!("{}/{}/no-hook", concurrent, is_async.desc());
             bench_calls(&mut c.benchmark_group(&name), &mut store);
 
             // Bench again with a "call hook" enabled
             store.call_hook(|_, _| Ok(()));
-            let name = format!("{}/hook-sync", is_async.desc());
+            let name = format!("{}/{}/hook-sync", concurrent, is_async.desc());
             bench_calls(&mut c.benchmark_group(&name), &mut store);
         }
     }
@@ -676,7 +701,7 @@ mod component {
             let typed = instance
                 .get_typed_func::<Params, Results>(&mut *store, name)
                 .unwrap();
-            b.iter(|| {
+            bench::iter(b, || {
                 let results = if is_async.use_async() {
                     run_await(typed.call_async(&mut *store, typed_params)).unwrap()
                 } else {
@@ -694,7 +719,7 @@ mod component {
                 let params = typed_params.to_component_vals();
                 let expected_results = typed_results.to_component_vals();
                 let mut results = vec![component::Val::U32(0); expected_results.len()];
-                b.iter(|| {
+                bench::iter(b, || {
                     if is_async.use_async() {
                         run_await(untyped.call_async(&mut *store, &params, &mut results)).unwrap();
                     } else {
@@ -779,19 +804,19 @@ mod component {
             )
         "#;
 
-        for (engine, is_async) in engines() {
+        for (concurrent, engine, is_async) in engines() {
             let mut store = Store::new(&engine, ());
             let component = component::Component::new(&engine, module).unwrap();
 
             bench_calls(
-                &mut c.benchmark_group(&format!("{}/no-hook", is_async.desc())),
+                &mut c.benchmark_group(&format!("{}/{}/no-hook", concurrent, is_async.desc())),
                 &mut store,
                 &component,
                 is_async,
             );
             store.call_hook(|_, _| Ok(()));
             bench_calls(
-                &mut c.benchmark_group(&format!("{}/hook-sync", is_async.desc())),
+                &mut c.benchmark_group(&format!("{}/{}/hook-sync", concurrent, is_async.desc())),
                 &mut store,
                 &component,
                 is_async,
@@ -892,13 +917,13 @@ mod component {
                     .get_typed_func::<(u64,), ()>(&mut *store, "run-nop")
                     .unwrap();
                 b.iter_custom(|iters| {
-                    let start = Instant::now();
+                    let start = Timer::start();
                     if is_async.use_async() {
                         run_await(run.call_async(&mut *store, (iters,))).unwrap();
                     } else {
                         run.call(&mut *store, (iters,)).unwrap();
                     }
-                    start.elapsed()
+                    start.stop()
                 })
             });
             group.bench_function(
@@ -908,17 +933,306 @@ mod component {
                         .get_typed_func::<(u64,), ()>(&mut *store, "run-nop-params-and-results")
                         .unwrap();
                     b.iter_custom(|iters| {
-                        let start = Instant::now();
+                        let start = Timer::start();
                         if is_async.use_async() {
                             run_await(run.call_async(&mut *store, (iters,))).unwrap();
                         } else {
                             run.call(&mut *store, (iters,)).unwrap();
                         }
-                        start.elapsed()
+                        start.stop()
                     })
                 },
             );
         }
+    }
+}
+
+#[cfg(feature = "component-model-async")]
+mod component_async {
+    use super::*;
+    use wasmtime::component::{Component, Linker, Resource, ResourceType};
+
+    pub fn measure_execution_time(c: &mut Criterion) {
+        let mut group = c.benchmark_group("component-async");
+        host_to_wasm(&mut group);
+        wasm_to_host(&mut group);
+    }
+
+    fn engine() -> Engine {
+        let mut config = Config::new();
+        config.wasm_component_model_async(true);
+        Engine::new(&config).unwrap()
+    }
+
+    fn host_to_wasm(group: &mut BenchmarkGroup<'_, WallTime>) {
+        let engine = engine();
+        let component = Component::new(
+            &engine,
+            r#"
+                (component
+                    (core module $m
+                        (import "" "task.return" (func $task-return))
+                        (func (export "nop") (result i32)
+                            call $task-return
+                            i32.const 0
+                        )
+                        (func (export "callback") (param i32 i32 i32) (result i32)
+                            unreachable
+                        )
+                    )
+                    (core func $task-return (canon task.return))
+                    (core instance $i (instantiate $m
+                        (with "" (instance
+                            (export "task.return" (func $task-return))
+                        ))
+                    ))
+                    (func (export "nop") async
+                        (canon lift (core func $i "nop")
+                            async
+                            (callback (core func $i "callback"))
+                        )
+                    )
+                )
+            "#,
+        )
+        .unwrap();
+        let mut store = Store::new(&engine, ());
+        let instance =
+            run_await(Linker::new(&engine).instantiate_async(&mut store, &component)).unwrap();
+        let nop = instance
+            .get_typed_func::<(), ()>(&mut store, "nop")
+            .unwrap();
+
+        group.bench_function("host-to-wasm", |b| {
+            bench::iter(b, || {
+                run_await(store.run_concurrent(async |accessor| {
+                    nop.call_concurrent(accessor, ()).await.unwrap()
+                }))
+                .unwrap();
+            });
+        });
+    }
+
+    fn wasm_to_host(group: &mut BenchmarkGroup<'_, WallTime>) {
+        let mut config = Config::new();
+        config.wasm_component_model_async(true);
+        config.wasm_component_model_async_stackful(true);
+        let engine = Engine::new(&config).unwrap();
+        let component = Component::new(
+            &engine,
+            r#"
+                (component
+                    (import "r" (type $r (sub resource)))
+                    (import "nop" (func $nop async))
+                    (import "new" (func $new (result (own $r))))
+                    (import "borrow" (func $borrow async (param "r" (borrow $r))))
+                    (import "pending-once" (func $pending-once async))
+                    (core module $memory (memory (export "memory") 1))
+                    (core instance $memory (instantiate $memory))
+                    (core func $nop (canon lower (func $nop) async))
+                    (core func $new (canon lower (func $new)))
+                    (core func $borrow (canon lower (func $borrow) async))
+                    (core func $pending-once (canon lower (func $pending-once) async))
+                    (core func $drop (canon resource.drop $r))
+                    (core func $waitable-set-new (canon waitable-set.new))
+                    (core func $waitable-join (canon waitable.join))
+                    (core func $waitable-set-wait
+                        (canon waitable-set.wait (memory (core memory $memory "memory"))))
+                    (core func $waitable-set-drop (canon waitable-set.drop))
+                    (core func $subtask-drop (canon subtask.drop))
+                    (core module $m
+                        (import "" "memory" (memory 1))
+                        (import "" "nop" (func $nop (result i32)))
+                        (import "" "new" (func $new (result i32)))
+                        (import "" "borrow" (func $borrow (param i32) (result i32)))
+                        (import "" "pending-once" (func $pending-once (result i32)))
+                        (import "" "drop" (func $drop (param i32)))
+                        (import "" "waitable-set.new" (func $waitable-set-new (result i32)))
+                        (import "" "waitable.join" (func $waitable-join (param i32 i32)))
+                        (import "" "waitable-set.wait"
+                            (func $waitable-set-wait (param i32 i32) (result i32)))
+                        (import "" "waitable-set.drop" (func $waitable-set-drop (param i32)))
+                        (import "" "subtask.drop" (func $subtask-drop (param i32)))
+                        (import "" "task.return" (func $task-return))
+                        (func (export "run") (param $iters i64) (result i32)
+                            loop $l
+                                (drop (call $nop))
+                                (local.tee $iters (i64.add (local.get $iters) (i64.const -1))) 
+                                i64.const 0
+                                i64.ne
+                                br_if $l
+                            end
+
+                            call $task-return
+                            i32.const 0
+                        )
+                        (func (export "run-borrow") (param $iters i64) (result i32)
+                            (local $r i32)
+                            (local.set $r (call $new))
+                            loop $l
+                                (drop (call $borrow (local.get $r)))
+                                (local.tee $iters (i64.add (local.get $iters) (i64.const -1)))
+                                i64.const 0
+                                i64.ne
+                                br_if $l
+                            end
+
+                            (call $drop (local.get $r))
+                            call $task-return
+                            i32.const 0
+                        )
+                        (func (export "run-pending-once") (param $iters i64)
+                            (local $ret i32)
+                            (local $task i32)
+                            (local $set i32)
+                            (local.set $set (call $waitable-set-new))
+                            loop $l
+                                (local.set $ret (call $pending-once))
+                                ;; Verify that the first poll returned Pending.
+                                (if (i32.ne
+                                        (i32.and (local.get $ret) (i32.const 0xf))
+                                        (i32.const 1))
+                                    (then unreachable))
+                                (local.set $task
+                                    (i32.shr_u (local.get $ret) (i32.const 4)))
+                                (call $waitable-join
+                                    (local.get $task) (local.get $set))
+                                (drop (call $waitable-set-wait
+                                    (local.get $set) (i32.const 0)))
+                                (call $subtask-drop (local.get $task))
+                                (local.tee $iters
+                                    (i64.sub (local.get $iters) (i64.const 1)))
+                                i64.const 0
+                                i64.ne
+                                br_if $l
+                            end
+                            (call $waitable-set-drop (local.get $set))
+                            call $task-return
+                        )
+                        (func (export "callback") (param i32 i32 i32) (result i32)
+                            unreachable
+                        )
+                    )
+                    (core func $task-return (canon task.return))
+                    (core instance $i (instantiate $m
+                        (with "" (instance
+                            (export "memory" (memory $memory "memory"))
+                            (export "nop" (func $nop))
+                            (export "new" (func $new))
+                            (export "borrow" (func $borrow))
+                            (export "pending-once" (func $pending-once))
+                            (export "drop" (func $drop))
+                            (export "waitable-set.new" (func $waitable-set-new))
+                            (export "waitable.join" (func $waitable-join))
+                            (export "waitable-set.wait" (func $waitable-set-wait))
+                            (export "waitable-set.drop" (func $waitable-set-drop))
+                            (export "subtask.drop" (func $subtask-drop))
+                            (export "task.return" (func $task-return))
+                        ))
+                    ))
+                    (func (export "run") async (param "iterations" u64)
+                        (canon lift (core func $i "run")
+                            async
+                            (callback (core func $i "callback"))
+                        )
+                    )
+                    (func (export "run-borrow") async (param "iterations" u64)
+                        (canon lift (core func $i "run-borrow")
+                            async
+                            (callback (core func $i "callback"))
+                        )
+                    )
+                    (func (export "run-pending-once") async (param "iterations" u64)
+                        (canon lift (core func $i "run-pending-once") async)
+                    )
+                )
+            "#,
+        )
+        .unwrap();
+        let mut store = Store::new(&engine, ());
+        let mut linker = Linker::new(&engine);
+        linker
+            .root()
+            .resource("r", ResourceType::host::<u32>(), |_, _| Ok(()))
+            .unwrap();
+        linker
+            .root()
+            .func_wrap_concurrent("nop", |_, ()| Box::pin(async { Ok(()) }))
+            .unwrap();
+        linker
+            .root()
+            .func_wrap("new", |_, ()| Ok((Resource::<u32>::new_own(0),)))
+            .unwrap();
+        linker
+            .root()
+            .func_wrap_concurrent("borrow", |_, (_r,): (Resource<u32>,)| {
+                Box::pin(async { Ok(()) })
+            })
+            .unwrap();
+        linker
+            .root()
+            .func_wrap_concurrent("pending-once", |_, ()| {
+                let mut pending = true;
+                Box::pin(std::future::poll_fn(move |cx| {
+                    if std::mem::take(&mut pending) {
+                        cx.waker().wake_by_ref();
+                        Poll::Pending
+                    } else {
+                        Poll::Ready(Ok(()))
+                    }
+                }))
+            })
+            .unwrap();
+        let instance = run_await(linker.instantiate_async(&mut store, &component)).unwrap();
+        let run = instance
+            .get_typed_func::<(u64,), ()>(&mut store, "run")
+            .unwrap();
+
+        group.bench_function("wasm-to-host", |b| {
+            b.iter_custom(|iterations| {
+                let start = Timer::start();
+                run_await(store.run_concurrent(async |accessor| {
+                    run.call_concurrent(accessor, (iterations,)).await.unwrap()
+                }))
+                .unwrap();
+                start.stop()
+            });
+        });
+
+        let run_borrow = instance
+            .get_typed_func::<(u64,), ()>(&mut store, "run-borrow")
+            .unwrap();
+        group.bench_function("wasm-to-host-borrow", |b| {
+            b.iter_custom(|iterations| {
+                let start = Timer::start();
+                run_await(store.run_concurrent(async |accessor| {
+                    run_borrow
+                        .call_concurrent(accessor, (iterations,))
+                        .await
+                        .unwrap()
+                }))
+                .unwrap();
+                start.stop()
+            });
+        });
+
+        let run_pending_once = instance
+            .get_typed_func::<(u64,), ()>(&mut store, "run-pending-once")
+            .unwrap();
+
+        group.bench_function("wasm-to-host-pending-once", |b| {
+            b.iter_custom(|iterations| {
+                let start = Timer::start();
+                run_await(store.run_concurrent(async |accessor| {
+                    run_pending_once
+                        .call_concurrent(accessor, (iterations,))
+                        .await
+                        .unwrap()
+                }))
+                .unwrap();
+                start.stop()
+            });
+        });
     }
 }
 
@@ -998,9 +1312,9 @@ mod indirect {
                         .get_typed_func::<(u32, u32), ()>(&mut store, "run")
                         .unwrap();
 
-                    let start = Instant::now();
+                    let start = Timer::start();
                     let result = run.call(&mut store, (0, calls.try_into().unwrap()));
-                    total += start.elapsed();
+                    total += start.stop();
 
                     result.unwrap();
                 }
@@ -1071,9 +1385,9 @@ mod indirect {
                         .get_typed_func::<(u32, u32), ()>(&mut store, "run")
                         .unwrap();
 
-                    let start = Instant::now();
+                    let start = Timer::start();
                     let result = run.call(&mut store, (0, calls.try_into().unwrap()));
-                    total += start.elapsed();
+                    total += start.stop();
 
                     result.unwrap();
                 }

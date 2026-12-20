@@ -11,20 +11,20 @@
 )
 ;; function u0:0(i64 vmctx, i64, i64) -> i32 tail {
 ;;     ss0 = explicit_slot 4, align = 4
-;;     region0 = 112 ""
-;;     region1 = 90 ""
-;;     region2 = 219 ""
-;;     region3 = 38 ""
-;;     region4 = 248 ""
-;;     region5 = 184 ""
-;;     region6 = 65 ""
+;;     region0 = 123 ""
+;;     region1 = 25 ""
+;;     region2 = 130 ""
+;;     region3 = 134 ""
+;;     region4 = 160 ""
+;;     region5 = 147 ""
+;;     region6 = 135 ""
 ;;     gv0 = vmctx
 ;;     gv1 = load.i64 notrap aligned readonly can_move region0 gv0+8
-;;     gv2 = load.i64 notrap aligned region1 gv1+24
+;;     gv2 = load.i64 notrap aligned region1 gv1+16
 ;;     sig0 = (i64 vmctx, i32, i32, i32, i32) -> i32 tail
 ;;     sig1 = (i64 vmctx, i64) -> i64 tail
-;;     fn0 = colocated u805306368:24 sig0
-;;     fn1 = colocated u805306368:25 sig1
+;;     fn0 = colocated u805306368:23 sig0
+;;     fn1 = colocated u805306368:24 sig1
 ;;     stack_limit = gv2
 ;;
 ;;                                 block0(v0: i64, v1: i64, v2: i64):
@@ -39,7 +39,7 @@
 ;; @0020                               v15 = call fn1(v0, v2), stack_map=[i32 @ ss0+0]
 ;; @0020                               v16 = ireduce.i32 v15
 ;; @0020                               v9 = load.i64 notrap aligned readonly can_move region0 v0+8
-;; @0020                               v10 = load.i64 notrap aligned readonly can_move region4 v9+32
+;; @0020                               v10 = load.i64 notrap aligned readonly can_move region4 v9+24
 ;; @0020                               v11 = uextend.i64 v8
 ;; @0020                               v12 = iadd v10, v11
 ;; @0020                               v13 = iconst.i64 24

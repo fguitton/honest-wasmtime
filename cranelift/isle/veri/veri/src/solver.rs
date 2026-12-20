@@ -1,7 +1,12 @@
-use std::{cmp::Ordering, collections::HashSet, iter::zip};
+use std::{
+    cmp::Ordering,
+    collections::{HashMap, HashSet},
+    iter::zip,
+};
 
-use anyhow::{Context as _, Error, Result, bail, format_err};
-use easy_smt::{Context, Response, SExpr, SExprData};
+use anyhow::{Context as _, Error, Result, bail};
+use cranelift_isle::ast::Lanes;
+use cranelift_isle_veri_caching::{Context, Response, SExpr, SExprData};
 use num_bigint::BigUint;
 use num_traits::Num as _;
 
@@ -75,6 +80,18 @@ pub enum Dialect {
     Z3,
 }
 
+/// Expression not valid at its inferred widths.
+#[derive(Debug)]
+struct IllTypedWidth(&'static str);
+
+impl std::fmt::Display for IllTypedWidth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for IllTypedWidth {}
+
 pub struct Solver<'a> {
     smt: Context,
     dialect: Dialect,
@@ -86,6 +103,16 @@ pub struct Solver<'a> {
     /// Widths for which the deterministic `fp.sqrt` uninterpreted function has
     /// already been declared (see [`Solver::fp_sqrt`]).
     sqrt_uf_widths: HashSet<usize>,
+
+    /// Ill-typed expressions, left unconstrained.
+    ill_typed: Vec<(ExprId, String)>,
+
+    /// Expressions that stand for another: the lane variables and results of
+    /// single-lane lane maps, which are their vectors and bodies.
+    alias: HashMap<ExprId, ExprId>,
+
+    /// Bindings for per-lane mappings.
+    lane_env: HashMap<ExprId, SExpr>,
 }
 
 impl Drop for Solver<'_> {
@@ -110,6 +137,9 @@ impl<'a> Solver<'a> {
             assignment,
             tmp_idx: 0,
             sqrt_uf_widths: HashSet::new(),
+            ill_typed: Vec::new(),
+            alias: HashMap::new(),
+            lane_env: HashMap::new(),
         };
         solver.prelude()?;
         Ok(solver)
@@ -131,9 +161,20 @@ impl<'a> Solver<'a> {
     }
 
     pub fn encode(&mut self) -> Result<()> {
+        self.encode_exprs(&HashSet::new())
+    }
+
+    /// Declare and define the expressions, other than those in `skip`.
+    fn encode_exprs(&mut self, skip: &HashSet<ExprId>) -> Result<()> {
+        // Simplifies the scalar case of specs to just the body
+        self.resolve_single_lane_maps();
+
         // Expressions
         for (i, expr) in self.conditions.exprs.iter().enumerate() {
             let x = ExprId(i);
+            if self.alias.contains_key(&x) || skip.contains(&x) {
+                continue;
+            }
             self.declare_expr(x)?;
             if !expr.is_variable() {
                 self.assign_expr(x, expr)?;
@@ -141,6 +182,40 @@ impl<'a> Solver<'a> {
         }
 
         Ok(())
+    }
+
+    /// Check whether the left-hand side of the rule can match at all under this
+    /// type assignment, ignoring the right-hand side.
+    ///
+    /// The assignment need only type the left-hand side expressions.
+    pub fn check_lhs_feasibility(&mut self) -> Result<Applicability> {
+        // Encode left-hand side expressions.
+        let rhs = self.conditions.rhs_dependent_exprs();
+        self.encode_exprs(&rhs)?;
+
+        // Check left-hand side assumptions, together with the typing facts of
+        // the term's contract.
+        self.smt.push()?;
+        let assumptions: Vec<ExprId> = self
+            .conditions
+            .assumptions
+            .iter()
+            .chain(&self.conditions.contract_facts)
+            .copied()
+            .filter(|a| !rhs.contains(a))
+            .collect();
+        let assumptions = self.all(&assumptions);
+        self.smt.assert(assumptions)?;
+
+        let verdict = match self.check()? {
+            Response::Sat => Applicability::Applicable,
+            Response::Unsat => Applicability::Inapplicable,
+            Response::Unknown => Applicability::Unknown,
+        };
+
+        self.smt.pop()?;
+
+        Ok(verdict)
     }
 
     pub fn check_assumptions_feasibility(&mut self) -> Result<Applicability> {
@@ -159,6 +234,29 @@ impl<'a> Solver<'a> {
         };
 
         // Leave solver context frame.
+        self.smt.pop()?;
+
+        Ok(verdict)
+    }
+
+    /// Expressions ill-typed under this type instantiation.
+    pub fn ill_typed(&self) -> &[(ExprId, String)] {
+        &self.ill_typed
+    }
+
+    /// Check the assumptions are unsatisfiable, with a model if not.
+    pub fn check_assumptions_unreachable(&mut self) -> Result<Verification> {
+        self.smt.push()?;
+
+        let assumptions = self.all(&self.conditions.assumptions);
+        self.smt.assert(assumptions)?;
+
+        let verdict = match self.check()? {
+            Response::Sat => Verification::Failure(self.model()?),
+            Response::Unsat => Verification::Success,
+            Response::Unknown => Verification::Unknown,
+        };
+
         self.smt.pop()?;
 
         Ok(verdict)
@@ -262,9 +360,16 @@ impl<'a> Solver<'a> {
 
     fn assign_expr(&mut self, x: ExprId, expr: &Expr) -> Result<()> {
         let lhs = self.smt.atom(self.expr_name(x));
-        let rhs = self
-            .expr_to_smt(expr)
-            .map_err(|err| self.error(x, err.to_string()))?;
+        let rhs = match self.expr_to_smt(expr) {
+            Ok(rhs) => rhs,
+            Err(err) => {
+                if let Some(ill_typed) = err.downcast_ref::<IllTypedWidth>() {
+                    self.ill_typed.push((x, ill_typed.to_string()));
+                    return Ok(());
+                }
+                return Err(self.error(x, err.to_string()));
+            }
+        };
         Ok(self.smt.assert(
             self.smt
                 .named(format!("expr{}", x.index()), self.smt.eq(lhs, rhs)),
@@ -416,6 +521,16 @@ impl<'a> Solver<'a> {
             Expr::FPToUBV(w, x) => self.fp_to_bv(w, x, false),
             Expr::FPToSBV(w, x) => self.fp_to_bv(w, x, true),
             Expr::WidthOf(x) => self.width_of(x),
+            Expr::LanesOf(x) => Ok(self.smt.numeral(self.assignment.lanes_or_scalar(x))),
+            Expr::LaneMap {
+                ref binders,
+                ref scope,
+                body,
+                lanes,
+            } => {
+                let (binders, scope) = (binders.clone(), scope.clone());
+                self.lane_map(&binders, scope, body, lanes)
+            }
             Expr::FPPositiveInfinity(x) => Ok(self.fp_value("+oo", x)?),
             Expr::FPNegativeInfinity(x) => Ok(self.fp_value("-oo", x)?),
             Expr::FPPositiveZero(x) => Ok(self.fp_value("+zero", x)?),
@@ -488,7 +603,7 @@ impl<'a> Solver<'a> {
         // Build zero_extend expression.
         let padding = dst
             .checked_sub(src)
-            .ok_or(format_err!("cannot zero extend to smaller width"))?;
+            .ok_or(IllTypedWidth("cannot zero extend to smaller width"))?;
         Ok(self.zero_extend(padding, self.expr_atom(x)))
     }
 
@@ -512,7 +627,7 @@ impl<'a> Solver<'a> {
         // Build sign_extend expression.
         let padding = dst
             .checked_sub(src)
-            .ok_or(format_err!("cannot sign extend to smaller width"))?;
+            .ok_or(IllTypedWidth("cannot sign extend to smaller width"))?;
         Ok(self.sign_extend(padding, self.expr_atom(x)))
     }
 
@@ -567,6 +682,97 @@ impl<'a> Solver<'a> {
 
         // Substitute known constant width.
         Ok(self.smt.numeral(width))
+    }
+
+    /// A lane map over a single lane is just its body: alias each lane
+    /// variable to its vector and the lane map to its body, so none of them is
+    /// declared and the encoding is the body written over the vectors.
+    fn resolve_single_lane_maps(&mut self) {
+        for (i, expr) in self.conditions.exprs.iter().enumerate() {
+            let Expr::LaneMap { binders, body, .. } = expr else {
+                continue;
+            };
+            if Self::lane_count(&self.assignment, binders) != 1 {
+                continue;
+            }
+            for (lane, vector) in binders {
+                self.alias.insert(*lane, *vector);
+            }
+            self.alias.insert(ExprId(i), *body);
+        }
+    }
+
+    /// Lane count of a lane map. Type inference gives every bound vector the
+    /// same count, so the first decides.
+    fn lane_count(assignment: &Assignment, binders: &[(ExprId, ExprId)]) -> usize {
+        binders
+            .first()
+            .map_or(1, |(_, vector)| assignment.lanes_or_scalar(*vector))
+    }
+
+    /// Encode a lane map over several lanes. Per lane, each lane variable is
+    /// bound to that lane of its vector and every expression in the body's
+    /// scope is freshly declared.
+    fn lane_map(
+        &mut self,
+        binders: &[(ExprId, ExprId)],
+        scope: std::ops::Range<usize>,
+        body: ExprId,
+        lanes: Lanes,
+    ) -> Result<SExpr> {
+        let conditions = self.conditions;
+        let n = Self::lane_count(&self.assignment, binders);
+        debug_assert!(n > 1, "single-lane lane maps are resolved before encoding");
+
+        let mut vectors = Vec::new();
+        for (lane, vector) in binders {
+            let width = self
+                .assignment
+                .try_bit_vector_width(*vector)
+                .context("lane map vector should be a bit-vector of known width")?;
+            vectors.push((*lane, self.expr_atom(*vector), width / n));
+        }
+
+        let mut results = Vec::new();
+        for i in 0..n {
+            self.lane_env.clear();
+            for &(lane, vector, lane_bits) in &vectors {
+                let slice = self.extract((i + 1) * lane_bits - 1, i * lane_bits, vector);
+                self.lane_env.insert(lane, slice);
+            }
+            for x in scope.clone().map(ExprId) {
+                let expr = &conditions.exprs[x.index()];
+                if matches!(expr, Expr::LaneMap { .. }) {
+                    bail!("lane maps do not nest");
+                }
+                let sort = self.type_to_sort(&self.assignment.try_assignment(x)?.ty())?;
+                let name = format!("$lane{i}_{}_{}", self.expr_name(x), self.tmp_idx);
+                self.tmp_idx += 1;
+                self.smt.declare_const(&name, sort)?;
+                let atom = self.smt.atom(name);
+                if !expr.is_variable() {
+                    let rhs = self.expr_to_smt(expr)?;
+                    self.smt.assert(self.smt.eq(atom, rhs))?;
+                }
+                self.lane_env.insert(x, atom);
+            }
+            results.push(self.expr_atom(body));
+        }
+        self.lane_env.clear();
+
+        match lanes {
+            Lanes::All => Ok(self.smt.and_many(results)),
+            Lanes::Any => Ok(self.smt.or_many(results)),
+            Lanes::Map => {
+                // `concat` puts its first argument in the high bits; lane 0 is lowest.
+                let mut results = results.into_iter().rev();
+                let mut acc = results.next().expect("at least one lane");
+                for lane in results {
+                    acc = self.smt.concat(acc, lane);
+                }
+                Ok(acc)
+            }
+        }
     }
 
     fn verification_condition(&mut self) -> Result<()> {
@@ -921,6 +1127,13 @@ impl<'a> Solver<'a> {
     fn const_from_sexpr(&self, sexpr: SExpr) -> Result<Const> {
         match self.smt.get(sexpr) {
             SExprData::Atom(a) => Self::const_from_literal(a),
+            // Negative integer: (- n).
+            SExprData::List([op, n]) if matches!(self.smt.get(*op), SExprData::Atom("-")) => {
+                match self.const_from_sexpr(*n)? {
+                    Const::Int(v) => Ok(Const::Int(-v)),
+                    c => bail!("unsupported negated smt const: {c}"),
+                }
+            }
             SExprData::List(exprs) => self.const_from_qualified_abstract_value(exprs),
             SExprData::String(s) => bail!("unsupported smt const: {s}"),
         }
@@ -986,6 +1199,13 @@ impl<'a> Solver<'a> {
     }
 
     fn expr_atom(&self, x: ExprId) -> SExpr {
+        let mut x = x;
+        while let Some(target) = self.alias.get(&x) {
+            x = *target;
+        }
+        if let Some(atom) = self.lane_env.get(&x) {
+            return *atom;
+        }
         self.smt.atom(self.expr_name(x))
     }
 

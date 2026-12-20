@@ -29,7 +29,7 @@
 ;;       str     x28, [sp, #-0x10]!
 ;;       mov     x28, sp
 ;;       ldur    x16, [x0, #8]
-;;       ldur    x16, [x16, #0x18]
+;;       ldur    x16, [x16, #0x10]
 ;;       mov     x17, #0
 ;;       movk    x17, #0x40
 ;;       add     x16, x16, x17
@@ -97,7 +97,7 @@
 ;;       ldur    x1, [x28, #0x10]
 ;;       ldur    x2, [x28, #8]
 ;;       ldur    x3, [x28]
-;;       bl      #0x4a0
+;;       bl      #0x498
 ;;  128: add     x28, x28, #0x18
 ;;       mov     sp, x28
 ;;       ldur    x9, [x28, #0x20]
@@ -119,12 +119,12 @@
 ;;       str     x28, [sp, #-0x10]!
 ;;       mov     x28, sp
 ;;       ldur    x16, [x0, #8]
-;;       ldur    x16, [x16, #0x18]
+;;       ldur    x16, [x16, #0x10]
 ;;       mov     x17, #0
 ;;       movk    x17, #0x40
 ;;       add     x16, x16, x17
 ;;       cmp     sp, x16
-;;       b.lo    #0x254
+;;       b.lo    #0x24c
 ;;  18c: mov     x9, x0
 ;;       sub     x28, x28, #0x20
 ;;       mov     sp, x28
@@ -140,7 +140,7 @@
 ;;       add     x4, x4, w0, uxtw
 ;;       ldur    x5, [x9, #0x48]
 ;;       cmp     x4, x5, uxtx
-;;       b.hi    #0x258
+;;       b.hi    #0x250
 ;;  1cc: ldur    x3, [x9, #0x40]
 ;;       add     x3, x3, w2, uxtw
 ;;       mov     x6, #0
@@ -163,10 +163,8 @@
 ;;       ldur    x1, [x28, #0x18]
 ;;       ldur    w2, [x28, #0x14]
 ;;       ldur    x3, [x28, #0xc]
-;;       bl      #0x4d0
-;;  228: add     x28, x28, #0xc
-;;       mov     sp, x28
-;;       add     x28, x28, #0x14
+;;       bl      #0x4c8
+;;  228: add     x28, x28, #0x20
 ;;       mov     sp, x28
 ;;       ldur    x9, [x28, #0x18]
 ;;       add     x28, x28, #0x20
@@ -175,8 +173,8 @@
 ;;       ldr     x28, [sp], #0x10
 ;;       ldp     x29, x30, [sp], #0x10
 ;;       ret
-;;  254: udf     #0xc11f
-;;  258: udf     #0xc11f
+;;  24c: udf     #0xc11f
+;;  250: udf     #0xc11f
 ;;
 ;; wasm[0]::function[2]::init32:
 ;;       stp     x29, x30, [sp, #-0x10]!
@@ -184,12 +182,12 @@
 ;;       str     x28, [sp, #-0x10]!
 ;;       mov     x28, sp
 ;;       ldur    x16, [x0, #8]
-;;       ldur    x16, [x16, #0x18]
+;;       ldur    x16, [x16, #0x10]
 ;;       mov     x17, #0
 ;;       movk    x17, #0x40
 ;;       add     x16, x16, x17
 ;;       cmp     sp, x16
-;;       b.lo    #0x390
+;;       b.lo    #0x388
 ;;  28c: mov     x9, x0
 ;;       sub     x28, x28, #0x20
 ;;       mov     sp, x28
@@ -206,7 +204,7 @@
 ;;       add     x4, x4, w0, uxtw
 ;;       ldur    x5, [x9, #0x48]
 ;;       cmp     x4, x5, uxtx
-;;       b.hi    #0x394
+;;       b.hi    #0x38c
 ;;  2d0: ldur    x3, [x9, #0x40]
 ;;       add     x3, x3, w2, uxtw
 ;;       mov     x6, #0
@@ -216,9 +214,9 @@
 ;;       ldur    w2, [x9, #0x68]
 ;;       mov     w4, w1
 ;;       adds    w4, w4, w0, uxtx
-;;       b.hs    #0x398
+;;       b.hs    #0x390
 ;;  2f8: cmp     w4, w2, uxtx
-;;       b.hi    #0x39c
+;;       b.hi    #0x394
 ;;  300: ldur    x5, [x9, #0x60]
 ;;       add     x5, x5, w1, uxtw
 ;;       mov     x6, #0
@@ -243,10 +241,8 @@
 ;;       ldur    x1, [x28, #0x18]
 ;;       ldur    x2, [x28, #0x10]
 ;;       ldur    w3, [x28, #0xc]
-;;       bl      #0x4a0
-;;  364: add     x28, x28, #0xc
-;;       mov     sp, x28
-;;       add     x28, x28, #0x14
+;;       bl      #0x498
+;;  364: add     x28, x28, #0x20
 ;;       mov     sp, x28
 ;;       ldur    x9, [x28, #0x18]
 ;;       add     x28, x28, #0x20
@@ -255,7 +251,7 @@
 ;;       ldr     x28, [sp], #0x10
 ;;       ldp     x29, x30, [sp], #0x10
 ;;       ret
+;;  388: udf     #0xc11f
+;;  38c: udf     #0xc11f
 ;;  390: udf     #0xc11f
 ;;  394: udf     #0xc11f
-;;  398: udf     #0xc11f
-;;  39c: udf     #0xc11f

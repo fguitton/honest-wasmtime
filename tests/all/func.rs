@@ -7,35 +7,6 @@ use wasmtime_test_macros::wasmtime_test;
 
 #[wasmtime_test]
 #[cfg_attr(miri, ignore)]
-fn call_wasm_to_wasm(config: &mut Config) -> Result<()> {
-    let wasm = wat::parse_str(
-        r#"
-          (module
-            (func (result i32 i32 i32)
-              i32.const 1
-              i32.const 2
-              i32.const 3
-            )
-            (func (export "run") (result i32 i32 i32)
-                call 0
-            )
-          )
-        "#,
-    )?;
-    let engine = Engine::new(&config)?;
-    let mut store = Store::<()>::new(&engine, ());
-    let module = Module::new(store.engine(), &wasm)?;
-    let instance = Instance::new(&mut store, &module, &[])?;
-    let func = instance
-        .get_typed_func::<(), (i32, i32, i32)>(&mut store, "run")
-        .unwrap();
-    let results = func.call(&mut store, ())?;
-    assert_eq!(results, (1, 2, 3));
-    Ok(())
-}
-
-#[wasmtime_test]
-#[cfg_attr(miri, ignore)]
 fn call_wasm_to_native(config: &mut Config) -> Result<()> {
     let wasm = wat::parse_str(
         r#"
@@ -287,7 +258,7 @@ fn call_indirect_native_from_wasm_import_table(config: &mut Config) -> Result<()
     let func = Func::wrap(&mut store, || -> (i32, i32, i32) { (10, 20, 30) });
     let table = Table::new(
         &mut store,
-        TableType::new(RefType::FUNCREF, 1, Some(1)),
+        TableType::new(RefType::FUNCREF, 1, Some(1))?,
         Ref::Func(Some(func)),
     )?;
     let instance = Instance::new(&mut store, &module, &[table.into()])?;
@@ -750,8 +721,12 @@ fn import_works() -> Result<()> {
 
     let instance = Instance::new(&mut store, &module, &imports)?;
     let run = instance.get_func(&mut store, "run").unwrap();
-    let hello = Val::ExternRef(Some(ExternRef::new(&mut store, "hello".to_string())?));
-    let goodbye = Val::ExternRef(Some(ExternRef::new(&mut store, "goodbye".to_string())?));
+    let hello = Val::ExternRef(Some(
+        ExternRef::new(&mut store, "hello".to_string())?.into(),
+    ));
+    let goodbye = Val::ExternRef(Some(
+        ExternRef::new(&mut store, "goodbye".to_string())?.into(),
+    ));
     let funcref = Val::FuncRef(Some(Func::wrap(&mut store, || -> i32 { 42 })));
     run.call(&mut store, &[hello, goodbye, funcref], &mut [])?;
 
@@ -1140,6 +1115,7 @@ fn pass_cross_store_arg(config: &mut Config) -> wasmtime::Result<()> {
 fn externref_signature_no_reference_types() -> wasmtime::Result<()> {
     let mut config = Config::new();
     config.wasm_reference_types(false);
+    config.wasm_component_model_async(false);
     let mut store = Store::new(&Engine::new(&config)?, ());
     Func::wrap(&mut store, |_: Option<Func>| {});
     let func_ty = FuncType::new(
@@ -1556,7 +1532,7 @@ fn typed_funcs_count_params_correctly_in_error_messages(
     Ok(())
 }
 
-#[wasmtime_test(wasm_features(reference_types, gc_types))]
+#[wasmtime_test(wasm_features(reference_types))]
 #[cfg_attr(miri, ignore)]
 fn calls_with_funcref_and_externref(config: &mut Config) -> wasmtime::Result<()> {
     let engine = Engine::new(&config)?;
@@ -1651,10 +1627,17 @@ fn calls_with_funcref_and_externref(config: &mut Config) -> wasmtime::Result<()>
     assert!(b.is_none());
     untyped.call(
         &mut store,
-        &[Val::FuncRef(None), Val::ExternRef(Some(my_externref))],
+        &[
+            Val::FuncRef(None),
+            Val::ExternRef(Some(my_externref.into())),
+        ],
         &mut results,
     )?;
-    assert_my_externref(&store, results[0].unwrap_externref().copied());
+    let externref = results[0]
+        .unwrap_externref()
+        .map(|e| e.to_rooted(&mut store))
+        .transpose()?;
+    assert_my_externref(&store, externref);
     assert!(results[1].unwrap_funcref().is_none());
 
     // funcref=Some, externref=Some
@@ -1665,11 +1648,15 @@ fn calls_with_funcref_and_externref(config: &mut Config) -> wasmtime::Result<()>
         &mut store,
         &[
             Val::FuncRef(Some(my_funcref)),
-            Val::ExternRef(Some(my_externref)),
+            Val::ExternRef(Some(my_externref.into())),
         ],
         &mut results,
     )?;
-    assert_my_externref(&store, results[0].unwrap_externref().copied());
+    let externref = results[0]
+        .unwrap_externref()
+        .map(|e| e.to_rooted(&mut store))
+        .transpose()?;
+    assert_my_externref(&store, externref);
     assert_my_funcref(&mut store, results[1].unwrap_funcref())?;
 
     Ok(())
@@ -1744,6 +1731,72 @@ fn typed_concrete_param(config: &mut Config) -> wasmtime::Result<()> {
     let e = format!("{e:?}");
     assert!(e.contains("type mismatch with parameters"));
     assert!(e.contains("type mismatch: expected func, found extern"));
+
+    Ok(())
+}
+
+#[wasmtime_test(wasm_features(gc, function_references))]
+#[cfg_attr(miri, ignore)]
+fn typed_concrete_gc_param_with_i31_and_none(config: &mut Config) -> wasmtime::Result<()> {
+    let engine = Engine::new(&config)?;
+    let module = Module::new(
+        &engine,
+        r#"
+            (module
+                (type $s (struct (field i32)))
+                (type $a (array i32))
+                (type $f (func))
+                (func (export "nullable-struct") (param (ref null $s)))
+                (func (export "struct") (param (ref $s)))
+                (func (export "array") (param (ref $a)))
+                (func (export "func") (param (ref $f)))
+            )
+        "#,
+    )?;
+    let mut store = Store::new(&engine, ());
+    let instance = Instance::new(&mut store, &module, &[])?;
+
+    // `(ref null none)` is a subtype of every nullable struct and array type,
+    // so passing null is fine.
+    let f = instance.get_typed_func::<Option<NoneRef>, ()>(&mut store, "nullable-struct")?;
+    f.call(&mut store, None)?;
+
+    // however while `i31ref` is in the same type hierarchy as `(ref null
+    // $struct)` to get `f` here it fails the type-check at runtime.
+    let f = instance.get_typed_func::<Option<I31>, ()>(&mut store, "nullable-struct")?;
+    f.call(&mut store, None)?;
+    assert!(f.call(&mut store, I31::new_i32(7)).is_err());
+
+    // Similar to above, these types are all in the same hierarchy so getting
+    // `f` works but actually calling it should fail.
+    for name in ["struct", "array"] {
+        let f = instance.get_typed_func::<I31, ()>(&mut store, name)?;
+        assert!(f.call(&mut store, I31::new_i32(7).unwrap()).is_err());
+
+        let f = instance.get_typed_func::<Option<I31>, ()>(&mut store, name)?;
+        assert!(f.call(&mut store, None).is_err());
+
+        let f = instance.get_typed_func::<Option<NoneRef>, ()>(&mut store, name)?;
+        assert!(f.call(&mut store, None).is_err());
+    }
+
+    // outside of the type hierarchy entirely, however, just fails to get `f` to
+    // begin with.
+    assert!(
+        instance
+            .get_typed_func::<I31, ()>(&mut store, "func")
+            .is_err()
+    );
+    assert!(
+        instance
+            .get_typed_func::<Option<I31>, ()>(&mut store, "func")
+            .is_err()
+    );
+    assert!(
+        instance
+            .get_typed_func::<Option<NoneRef>, ()>(&mut store, "func")
+            .is_err()
+    );
 
     Ok(())
 }
@@ -1845,10 +1898,9 @@ fn wrap_supertype_result() -> wasmtime::Result<()> {
     Ok(())
 }
 
-#[wasmtime_test(wasm_features(function_references))]
+#[wasmtime_test(wasm_features(gc, function_references))]
 #[cfg_attr(miri, ignore)]
 fn call_wasm_passing_subtype_func_param(config: &mut Config) -> wasmtime::Result<()> {
-    config.wasm_function_references(true);
     let engine = Engine::new(&config)?;
     let mut store = Store::new(&engine, ());
 
@@ -1856,7 +1908,7 @@ fn call_wasm_passing_subtype_func_param(config: &mut Config) -> wasmtime::Result
         &engine,
         r#"
             (module
-                (type $ty (func (result funcref)))
+                (type $ty (sub (func (result funcref))))
                 (func (export "f") (param (ref null $ty)) (result funcref)
                     ;; Return null if the funcref is null.
                     ref.null func
@@ -1875,6 +1927,8 @@ fn call_wasm_passing_subtype_func_param(config: &mut Config) -> wasmtime::Result
 
     let instance = Instance::new(&mut store, &module, &[])?;
     let f = instance.get_func(&mut store, "f").unwrap();
+    let ty = f.ty(&store).params().next().unwrap();
+    let ty = ty.unwrap_ref().heap_type().unwrap_concrete_func();
 
     let g_ty = FuncType::new(&engine, None, Some(ValType::I32));
     let g = Func::new(&mut store, g_ty.clone(), |_caller, _params, results| {
@@ -1882,17 +1936,19 @@ fn call_wasm_passing_subtype_func_param(config: &mut Config) -> wasmtime::Result
         Ok(())
     });
 
-    // h's type is a subtype of the Wasm-defined `$ty`:
+    // h's type is declared as a subtype of the Wasm-defined `$ty`:
     //
     //     (func (result (ref null g_ty))) <: (func (result funcref))
-    let h_ty = FuncType::new(
+    let h_ty = FuncType::with_finality_and_supertype(
         &engine,
-        None,
-        Some(ValType::Ref(RefType::new(
+        Finality::Final,
+        Some(ty),
+        [],
+        [ValType::Ref(RefType::new(
             true,
             HeapType::ConcreteFunc(g_ty),
-        ))),
-    );
+        ))],
+    )?;
     let h = Func::new(&mut store, h_ty, move |_caller, _params, results| {
         results[0] = Val::FuncRef(Some(g));
         Ok(())
@@ -2352,142 +2408,4 @@ fn wasm_to_host_trampolines_and_subtyping(config: &mut Config) -> Result<()> {
     f.call(&mut store, ())?;
 
     Ok(())
-}
-
-/// Run a component exporting a `g: func() -> u32` function both with and
-/// without inlining; check that it returns the expected value.
-fn assert_returns_regardless_of_inlining(
-    wat: &str,
-    expected: u32,
-    configure: impl Fn(&mut Config),
-) -> Result<()> {
-    for inlining in [wasmtime::Inlining::No, wasmtime::Inlining::Yes] {
-        let mut config = Config::new();
-        config.compiler_inlining(inlining);
-
-        // Make it so that function calls which *can* be inlined, *will* be
-        // inlined.
-        unsafe {
-            config.cranelift_flag_set(
-                "wasmtime_inlining_sum_size_threshold",
-                &u32::MAX.to_string(),
-            );
-        }
-
-        configure(&mut config);
-
-        let engine = Engine::new(&config)?;
-        let component = wasmtime::component::Component::new(&engine, wat)?;
-        let mut store = Store::new(&engine, ());
-        let instance =
-            wasmtime::component::Linker::new(&engine).instantiate(&mut store, &component)?;
-        let g = instance.get_typed_func::<(), (u32,)>(&mut store, "g")?;
-        let (result,) = g.call(&mut store, ())?;
-
-        assert_eq!(result, expected, "wrong result with {inlining:?}");
-    }
-    Ok(())
-}
-
-#[test]
-#[cfg_attr(miri, ignore)]
-fn issue_13538_memories() -> Result<()> {
-    // `g` reads memory, has `writeit` store a new value into it, then reads the
-    // same location again and returns it: the second read must observe the
-    // store (`123`), not the stale value from the first read (`0`).
-    assert_returns_regardless_of_inlining(
-        r#"
-            (component
-              (core module $M
-                (memory (export "mem") 1)
-                (func (export "writeit") (param i32 i32)
-                  (i32.store (local.get 0) (local.get 1)))
-              )
-              (core instance $m (instantiate $M))
-              (core module $N
-                (import "" "mem" (memory 1))
-                (import "" "writeit" (func $writeit (param i32 i32)))
-                (func (export "g") (result i32)
-                  (i32.load (i32.const 0))
-                  drop
-                  (call $writeit (i32.const 0) (i32.const 123))
-                  (i32.load (i32.const 0)))
-              )
-              (core instance $n (instantiate $N
-                  (with "" (instance
-                    (export "mem" (memory $m "mem"))
-                    (export "writeit" (func $m "writeit"))))))
-              (func (export "g") (result u32) (canon lift (core func $n "g"))))
-        "#,
-        123,
-        |_| {},
-    )
-}
-
-#[test]
-#[cfg_attr(miri, ignore)]
-fn issue_13538_globals() -> Result<()> {
-    // Same as `issue_13538_memories` but for globals.
-    assert_returns_regardless_of_inlining(
-        r#"
-            (component
-              (core module $M
-                (global (export "glob") (mut i32) (i32.const 0))
-                (func (export "writeit") (param i32)
-                  (global.set 0 (local.get 0)))
-              )
-              (core instance $m (instantiate $M))
-              (core module $N
-                (import "" "glob" (global $glob (mut i32)))
-                (import "" "writeit" (func $writeit (param i32)))
-                (func (export "g") (result i32)
-                  (global.get $glob)
-                  drop
-                  (call $writeit (i32.const 123))
-                  (global.get $glob))
-              )
-              (core instance $n (instantiate $N
-                  (with "" (instance
-                    (export "glob" (global $m "glob"))
-                    (export "writeit" (func $m "writeit"))))))
-              (func (export "g") (result u32) (canon lift (core func $n "g"))))
-        "#,
-        123,
-        |_| {},
-    )
-}
-
-#[test]
-#[cfg_attr(miri, ignore)]
-fn issue_13538_tables() -> Result<()> {
-    // Same as `issue_13538_memories` but for tables.
-    assert_returns_regardless_of_inlining(
-        r#"
-            (component
-              (core module $M
-                (table (export "tab") 1 1 (ref i31) (ref.i31 (i32.const 0)))
-                (func (export "writeit") (param i32)
-                  (table.set (i32.const 0) (ref.i31 (local.get 0))))
-              )
-              (core instance $m (instantiate $M))
-              (core module $N
-                (import "" "tab" (table 1 1 (ref i31)))
-                (import "" "writeit" (func $writeit (param i32)))
-                (func (export "g") (result i32)
-                  (drop (table.get (i32.const 0)))
-                  (call $writeit (i32.const 123))
-                  (i31.get_u (table.get (i32.const 0))))
-              )
-              (core instance $n (instantiate $N
-                  (with "" (instance
-                    (export "tab" (table $m "tab"))
-                    (export "writeit" (func $m "writeit"))))))
-              (func (export "g") (result u32) (canon lift (core func $n "g"))))
-        "#,
-        123,
-        |config| {
-            config.wasm_function_references(true);
-            config.wasm_gc(true);
-        },
-    )
 }

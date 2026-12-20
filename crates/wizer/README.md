@@ -22,6 +22,7 @@
 </div>
 
 * [About](#about)
+* [Install](#install)
 * [Example Usage](#example-usage)
 * [Caveats](#caveats)
 * [Using Wizer as a Library](#using-wizer-as-a-library)

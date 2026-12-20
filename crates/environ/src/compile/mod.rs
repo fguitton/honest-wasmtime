@@ -71,6 +71,23 @@ impl core::error::Error for CompileError {
     }
 }
 
+/// The component a core module is being compiled as part of.
+///
+/// A newtype, rather than a bare `&Component`, so that the `Compiler` trait can
+/// name the parameter without depending on `cfg(feature = "component-model")`.
+#[cfg(feature = "component-model")]
+#[derive(Clone, Copy)]
+pub struct EnclosingComponent<'a>(pub &'a crate::component::Component);
+
+/// Stand-in for `EnclosingComponent` when components are disabled at compile
+/// time.
+#[cfg(not(feature = "component-model"))]
+#[derive(Clone, Copy)]
+pub enum EnclosingComponent<'a> {
+    #[doc(hidden)]
+    Never(core::convert::Infallible, core::marker::PhantomData<&'a ()>),
+}
+
 /// Implementation of an incremental compilation's key/value cache store.
 ///
 /// In theory, this could just be Cranelift's `CacheKvStore` trait, but it is not as we want to
@@ -247,12 +264,17 @@ pub trait Compiler: Send + Sync {
     /// The body of the function is available in `data` and configuration
     /// values are also passed in via `tunables`. Type information in
     /// `translation` is all relative to `types`.
+    ///
+    /// `component` is the component this module is being compiled as part of,
+    /// if any. Fused adapters need it to compute offsets within the
+    /// `VMComponentContext` they will run against.
     fn compile_function(
         &self,
         translation: &ModuleTranslation<'_>,
         key: FuncKey,
         data: FunctionBodyData<'_>,
         types: &ModuleTypesBuilder,
+        component: Option<EnclosingComponent<'_>>,
         symbol: &str,
     ) -> Result<CompiledFunctionBody, CompileError>;
 
@@ -321,12 +343,12 @@ pub trait Compiler: Send + Sync {
 
         let triple = self.triple();
         let (arch, flags) = match triple.architecture {
-            X86_32(_) => (Architecture::I386, 0),
-            X86_64 => (Architecture::X86_64, 0),
-            Arm(_) => (Architecture::Arm, 0),
-            Aarch64(_) => (Architecture::Aarch64, 0),
-            S390x => (Architecture::S390x, 0),
-            Riscv64(_) => (Architecture::Riscv64, 0),
+            X86_32(_) => (Architecture::I386, object::elf::FileFlags(0)),
+            X86_64 => (Architecture::X86_64, object::elf::FileFlags(0)),
+            Arm(_) => (Architecture::Arm, object::elf::FileFlags(0)),
+            Aarch64(_) => (Architecture::Aarch64, object::elf::FileFlags(0)),
+            S390x => (Architecture::S390x, object::elf::FileFlags(0)),
+            Riscv64(_) => (Architecture::Riscv64, object::elf::FileFlags(0)),
             // XXX: the `object` crate won't successfully build an object
             // with relocations and such if it doesn't know the
             // architecture, so just pretend we are riscv64. Yolo!
@@ -383,6 +405,10 @@ pub trait Compiler: Send + Sync {
                 | OperatingSystem::TvOS(_),
                 Architecture::Aarch64(..),
             ) => 0x4000,
+            // According to
+            // https://devblogs.microsoft.com/oldnewthing/20210510-00/?p=105200
+            // it seems like windows always use a 4k page size.
+            (OperatingSystem::Windows, Architecture::Aarch64(..)) => 0x1000,
             // 64 KB is the maximal page size (i.e. memory translation granule size)
             // supported by the architecture and is used on some platforms.
             (_, Architecture::Aarch64(..)) => 0x10000,
@@ -398,6 +424,12 @@ pub trait Compiler: Send + Sync {
 
     /// Get a flag indicating whether branch protection is enabled.
     fn is_branch_protection_enabled(&self) -> bool;
+
+    /// Returns whether this compiler can compile the WebAssembly `v128` type
+    /// for its target.
+    fn supports_wasm_simd(&self) -> bool {
+        true
+    }
 
     /// Returns a suitable compiler usable for component-related compilations.
     ///
@@ -429,6 +461,18 @@ pub trait Compiler: Send + Sync {
         // By default, an ISA cannot create a System V CIE.
         None
     }
+
+    /// Invoked at the end of a module or component compilation and signals
+    /// that any transient caches across functions can now be dropped.
+    fn release_caches(&self);
+}
+
+/// Information about a call site, for use in inlining heuristics.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CallSite {
+    /// Whether this call site is in cold code (e.g. a block that has been
+    /// hinted as unlikely to execute).
+    pub is_cold: bool,
 }
 
 /// An inlining compiler.
@@ -443,12 +487,13 @@ pub trait InliningCompiler: Sync + Send {
     /// Process this function for inlining.
     ///
     /// Implementations should call `get_callee` for each of their direct
-    /// function call sites and if `get_callee` returns `Some(_)`, they should
-    /// inline the given function body into that call site.
+    /// function call sites, passing the callee and information about the call
+    /// site, and if `get_callee` returns `Some(_)`, they should inline the
+    /// given function body into that call site.
     fn inline<'a>(
         &self,
         func: &mut CompiledFunctionBody,
-        get_callee: &'a mut dyn FnMut(FuncKey) -> Option<&'a CompiledFunctionBody>,
+        get_callee: &'a mut dyn FnMut(FuncKey, CallSite) -> Option<&'a CompiledFunctionBody>,
     ) -> Result<()>;
 
     /// Finish compiling the given function.

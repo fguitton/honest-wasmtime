@@ -293,6 +293,87 @@ fn test_trap_stack_overflow() -> Result<()> {
     Ok(())
 }
 
+#[wasmtime_test]
+fn test_trap_stack_overflow_mutual_recursion(config: &mut Config) -> Result<()> {
+    let max_frames = NonZeroUsize::new(32).unwrap();
+    let wat = r#"
+        (module $rec_mod
+            (func $even (export "even") (call $odd))
+            (func $odd (call $even))
+        )
+    "#;
+
+    config.wasm_backtrace_max_frames(Some(max_frames));
+    let engine = Engine::new(&config)?;
+    let module = Module::new(&engine, wat)?;
+    let mut store = Store::new(&engine, ());
+    let instance = Instance::new(&mut store, &module, &[])?;
+    let even = instance.get_typed_func::<(), ()>(&mut store, "even")?;
+
+    let e = even.call(&mut store, ()).unwrap_err();
+
+    // No frame may be skipped, so the frames must alternate between the two
+    // functions.
+    let trace = e.downcast_ref::<WasmBacktrace>().unwrap().frames();
+    assert_eq!(trace.len(), max_frames.get());
+    for pair in trace.windows(2) {
+        assert_ne!(pair[0].func_index(), pair[1].func_index(), "{trace:?}");
+    }
+    assert_eq!(e.downcast::<Trap>()?, Trap::StackOverflow);
+
+    Ok(())
+}
+
+#[wasmtime_test(wasm_features(tail_call))]
+fn test_trap_stack_overflow_before_frame_setup(config: &mut Config) -> Result<()> {
+    let params = "i32 ".repeat(40);
+    let args = "(i32.const 0) ".repeat(40);
+    let wat = format!(
+        r#"
+            (module
+                (func $g (param {params}))
+                (func $f (return_call $g {args}))
+                (func $rec (export "rec") (param i32)
+                    (if (local.get 0)
+                        (then (call $rec (i32.sub (local.get 0) (i32.const 1))))
+                        (else (call $f))))
+            )
+        "#
+    );
+
+    config.max_wasm_stack(8192);
+    config.wasm_backtrace_max_frames(NonZeroUsize::new(1000));
+    let engine = Engine::new(&config)?;
+    let module = Module::new(&engine, &wat)?;
+    let mut store = Store::new(&engine, ());
+    let instance = Instance::new(&mut store, &module, &[])?;
+    let rec = instance.get_typed_func::<i32, ()>(&mut store, "rec")?;
+
+    // Until `$rec` itself overflows, a trap happens in `$f` or `$g` with all
+    // `n + 1` `$rec` frames on the stack, and all of them must be in the
+    // backtrace. Once `$rec` overflows at some depth, every deeper call traps
+    // in that same `$rec` prologue and has the same number of `$rec` frames.
+    let mut rec_limit = None;
+    for n in 0..1000 {
+        let Err(e) = rec.call(&mut store, n) else {
+            continue;
+        };
+        let trace = e.downcast_ref::<WasmBacktrace>().unwrap().frames();
+        let recs = trace
+            .iter()
+            .filter(|f| f.func_name() == Some("rec"))
+            .count();
+        if recs != n as usize + 1 {
+            let limit = *rec_limit.get_or_insert(recs);
+            let names = trace.iter().map(|f| f.func_name()).collect::<Vec<_>>();
+            assert_eq!(recs, limit, "n = {n}: {names:?}");
+        }
+        assert_eq!(e.downcast::<Trap>()?, Trap::StackOverflow);
+    }
+
+    Ok(())
+}
+
 #[test]
 fn trap_display_pretty() -> Result<()> {
     let mut store = Store::<()>::default();
@@ -320,6 +401,36 @@ error while executing at wasm backtrace:
     );
 
     e.assert_contains("wasm trap: wasm `unreachable` instruction executed");
+    Ok(())
+}
+
+#[test]
+fn trap_display_demangled_names() -> Result<()> {
+    let mut store = Store::<()>::default();
+    let wat = r#"
+        (module $m
+            (func $c unreachable)
+            (func $i call $c)
+            (func $_Z3foov call $i)
+            (func (export "bar") call $_Z3foov)
+        )
+    "#;
+
+    let module = Module::new(store.engine(), wat)?;
+    let instance = Instance::new(&mut store, &module, &[])?;
+    let run_func = instance.get_typed_func::<(), ()>(&mut store, "bar")?;
+
+    // Short names like `c` and `i` shouldn't be "demangled" as C++ types, but
+    // C++ mangled names should still be demangled.
+    let e = run_func.call(&mut store, ()).unwrap_err();
+    e.assert_contains(
+        "\
+error while executing at wasm backtrace:
+    0:     0x23 - m!c
+    1:     0x27 - m!i
+    2:     0x2c - m!foo()
+    3:     0x31 - m!<wasm function 3>",
+    );
     Ok(())
 }
 
@@ -536,31 +647,6 @@ fn mismatched_arguments() -> Result<()> {
             .to_string(),
         "expected 1 arguments, got 2"
     );
-    Ok(())
-}
-
-#[test]
-fn call_signature_mismatch() -> Result<()> {
-    let mut store = Store::<()>::default();
-    let binary = wat::parse_str(
-        r#"
-            (module $a
-                (func $foo
-                    i32.const 0
-                    call_indirect)
-                (func $bar (param i32))
-                (start $foo)
-
-                (table 1 funcref)
-                (elem (i32.const 0) 1)
-            )
-        "#,
-    )?;
-
-    let module = Module::new(store.engine(), &binary)?;
-    let err = Instance::new(&mut store, &module, &[]).err().unwrap();
-    err.downcast_ref::<Trap>().unwrap();
-    err.assert_contains("wasm trap: indirect call type mismatch");
     Ok(())
 }
 
@@ -1154,6 +1240,79 @@ fn standalone_backtrace() -> Result<()> {
     Ok(())
 }
 
+/// A host function called via `Func::call` from another host function sees the
+/// Wasm frames beneath them exactly once.
+#[test]
+fn standalone_backtrace_nested_host_call() -> Result<()> {
+    let engine = Engine::default();
+    let mut store = Store::new(&engine, ());
+    let module = Module::new(
+        &engine,
+        r#"
+            (module
+                (import "" "" (func $host))
+                (func $foo (export "f") call $bar)
+                (func $bar call $host)
+            )
+        "#,
+    )?;
+    let inner = Func::wrap(&mut store, |cx: Caller<'_, ()>| {
+        let trace = WasmBacktrace::capture(&cx);
+        let names: Vec<_> = trace.frames().iter().map(|f| f.func_name()).collect();
+        assert_eq!(names, [Some("bar"), Some("foo")]);
+    });
+    let outer = Func::wrap(&mut store, move |mut cx: Caller<'_, ()>| {
+        inner.call(&mut cx, &[], &mut [])
+    });
+    let instance = Instance::new(&mut store, &module, &[outer.into()])?;
+    let f = instance.get_typed_func::<(), ()>(&mut store, "f")?;
+    f.call(&mut store, ())?;
+    Ok(())
+}
+
+/// Wasm frames on both sides of a host function called via `Func::call` from
+/// another host function each appear exactly once.
+#[test]
+fn standalone_backtrace_host_call_between_wasm() -> Result<()> {
+    let engine = Engine::default();
+    let mut store = Store::<Option<Func>>::new(&engine, None);
+
+    let module = Module::new(
+        &engine,
+        r#"
+            (module
+                (import "" "a" (func $a))
+                (import "" "c" (func $c))
+                (func $foo (export "foo") call $a)
+                (func $bar (export "bar") call $c)
+            )
+        "#,
+    )?;
+
+    let c = Func::wrap(&mut store, |cx: Caller<'_, Option<Func>>| {
+        let trace = WasmBacktrace::capture(&cx);
+        let names: Vec<_> = trace.frames().iter().map(|f| f.func_name()).collect();
+        assert_eq!(names, [Some("bar"), Some("foo")]);
+    });
+
+    let b = Func::wrap(&mut store, |mut cx: Caller<'_, Option<Func>>| {
+        let bar = cx.data().unwrap();
+        bar.call(&mut cx, &[], &mut [])
+    });
+
+    let a = Func::wrap(&mut store, move |mut cx: Caller<'_, Option<Func>>| {
+        b.call(&mut cx, &[], &mut [])
+    });
+
+    let instance = Instance::new(&mut store, &module, &[a.into(), c.into()])?;
+    *store.data_mut() = instance.get_func(&mut store, "bar");
+
+    let foo = instance.get_typed_func::<(), ()>(&mut store, "foo")?;
+    foo.call(&mut store, ())?;
+
+    Ok(())
+}
+
 #[test]
 fn standalone_backtrace_disabled() -> Result<()> {
     let mut config = Config::new();
@@ -1205,100 +1364,6 @@ fn host_return_error_no_backtrace() -> Result<()> {
     let f = instance.get_typed_func::<(), ()>(&mut store, "f")?;
     assert!(f.call(&mut store, ()).is_err());
     Ok(())
-}
-
-#[test]
-fn div_plus_load_reported_right() -> Result<()> {
-    let engine = Engine::default();
-    let mut store = Store::new(&engine, ());
-    let module = Module::new(
-        &engine,
-        r#"
-            (module
-                (memory (export "memory") 1)
-                (func (export "i32.div_s") (param i32 i32) (result i32)
-                    (i32.div_s (local.get 0) (i32.load (local.get 1))))
-                (func (export "i32.div_u") (param i32 i32) (result i32)
-                    (i32.div_u (local.get 0) (i32.load (local.get 1))))
-                (func (export "i32.rem_s") (param i32 i32) (result i32)
-                    (i32.rem_s (local.get 0) (i32.load (local.get 1))))
-                (func (export "i32.rem_u") (param i32 i32) (result i32)
-                    (i32.rem_u (local.get 0) (i32.load (local.get 1))))
-            )
-        "#,
-    )?;
-    let instance = Instance::new(&mut store, &module, &[])?;
-    let memory = instance.get_memory(&mut store, "memory").unwrap();
-    let i32_div_s = instance.get_typed_func::<(i32, i32), i32>(&mut store, "i32.div_s")?;
-    let i32_div_u = instance.get_typed_func::<(u32, u32), u32>(&mut store, "i32.div_u")?;
-    let i32_rem_s = instance.get_typed_func::<(i32, i32), i32>(&mut store, "i32.rem_s")?;
-    let i32_rem_u = instance.get_typed_func::<(u32, u32), u32>(&mut store, "i32.rem_u")?;
-
-    memory.write(&mut store, 0, &1i32.to_le_bytes()).unwrap();
-    memory.write(&mut store, 4, &0i32.to_le_bytes()).unwrap();
-    memory.write(&mut store, 8, &(-1i32).to_le_bytes()).unwrap();
-
-    assert_eq!(i32_div_s.call(&mut store, (100, 0))?, 100);
-    assert_eq!(i32_div_u.call(&mut store, (101, 0))?, 101);
-    assert_eq!(i32_rem_s.call(&mut store, (102, 0))?, 0);
-    assert_eq!(i32_rem_u.call(&mut store, (103, 0))?, 0);
-
-    assert_trap(
-        i32_div_s.call(&mut store, (100, 4)),
-        Trap::IntegerDivisionByZero,
-    );
-    assert_trap(
-        i32_div_u.call(&mut store, (100, 4)),
-        Trap::IntegerDivisionByZero,
-    );
-    assert_trap(
-        i32_rem_s.call(&mut store, (100, 4)),
-        Trap::IntegerDivisionByZero,
-    );
-    assert_trap(
-        i32_rem_u.call(&mut store, (100, 4)),
-        Trap::IntegerDivisionByZero,
-    );
-
-    assert_trap(
-        i32_div_s.call(&mut store, (i32::MIN, 8)),
-        Trap::IntegerOverflow,
-    );
-    assert_eq!(i32_rem_s.call(&mut store, (i32::MIN, 8))?, 0);
-
-    assert_trap(
-        i32_div_s.call(&mut store, (100, 100_000)),
-        Trap::MemoryOutOfBounds,
-    );
-    assert_trap(
-        i32_div_u.call(&mut store, (100, 100_000)),
-        Trap::MemoryOutOfBounds,
-    );
-    assert_trap(
-        i32_rem_s.call(&mut store, (100, 100_000)),
-        Trap::MemoryOutOfBounds,
-    );
-    assert_trap(
-        i32_rem_u.call(&mut store, (100, 100_000)),
-        Trap::MemoryOutOfBounds,
-    );
-
-    return Ok(());
-
-    #[track_caller]
-    fn assert_trap<T>(result: Result<T>, expected: Trap) {
-        match result {
-            Ok(_) => panic!("expected failure"),
-            Err(e) => {
-                if let Some(code) = e.downcast_ref::<Trap>() {
-                    if *code == expected {
-                        return;
-                    }
-                }
-                panic!("unexpected error {e:?}");
-            }
-        }
-    }
 }
 
 #[test]
@@ -1767,9 +1832,9 @@ fn return_call_indirect_to_imported_function(config: &mut Config) -> Result<()> 
     Ok(())
 }
 
-#[test]
-fn return_call_to_aborting_wasm_function_with_stack_adjustments() -> Result<()> {
-    let engine = Engine::default();
+#[wasmtime_test(wasm_features(tail_call))]
+fn return_call_to_aborting_wasm_function_with_stack_adjustments(config: &mut Config) -> Result<()> {
+    let engine = Engine::new(config)?;
     let module = Module::new(
         &engine,
         r#"

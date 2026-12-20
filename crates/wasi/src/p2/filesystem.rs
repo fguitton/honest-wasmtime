@@ -1,6 +1,6 @@
 use crate::TrappableError;
 use crate::filesystem::File;
-use crate::filesystem::sys;
+use crate::filesystem::primitives;
 use crate::p2::bindings::filesystem::types;
 use crate::p2::{InputStream, OutputStream, Pollable, StreamError, StreamResult};
 use crate::runtime::AbortOnDropJoinHandle;
@@ -67,6 +67,7 @@ pub struct FileInputStream {
     file: File,
     position: u64,
     state: ReadState,
+    max_read_size: usize,
 }
 enum ReadState {
     Idle,
@@ -76,18 +77,19 @@ enum ReadState {
     Closed,
 }
 impl FileInputStream {
-    pub fn new(file: &File, position: u64) -> Self {
+    pub fn new(file: &File, position: u64, max_read_size: usize) -> Self {
         Self {
             file: file.clone(),
             position,
             state: ReadState::Idle,
+            max_read_size,
         }
     }
 
-    fn blocking_read(file: &cap_std::fs::File, offset: u64, size: usize) -> ReadState {
-        let mut buf = BytesMut::zeroed(size.min(crate::MAX_READ_SIZE_ALLOC));
+    fn blocking_read(file: &std::fs::File, offset: u64, size: usize) -> ReadState {
+        let mut buf = BytesMut::zeroed(size);
         loop {
-            match sys::read_at_cursor_unspecified(file, &mut buf, offset) {
+            match primitives::read_at_cursor_unspecified(file, &mut buf, offset) {
                 Ok(0) => return ReadState::Closed,
                 Ok(n) => {
                     buf.truncate(n);
@@ -121,6 +123,7 @@ impl InputStream for FileInputStream {
                 }
 
                 let p = self.position;
+                let size = size.min(self.max_read_size);
                 self.state = ReadState::Waiting(
                     self.file
                         .spawn_blocking(move |f| Self::blocking_read(f, p, size)),
@@ -147,11 +150,15 @@ impl InputStream for FileInputStream {
     /// Specialized blocking_* variant to bypass tokio's task spawning & joining
     /// overhead on synchronous file I/O.
     async fn blocking_read(&mut self, size: usize) -> StreamResult<Bytes> {
+        if size == 0 {
+            return self.read(size);
+        }
         self.wait_ready().await;
 
         // Before we defer to the regular `read`, make sure it has data ready to go:
         if let ReadState::Idle = self.state {
             let p = self.position;
+            let size = size.min(self.max_read_size);
             self.state = self
                 .file
                 .run_blocking(move |f| Self::blocking_read(f, p, size))
@@ -208,6 +215,7 @@ pub(crate) struct FileOutputStream {
     file: File,
     mode: FileOutputMode,
     state: OutputState,
+    max_write_size: usize,
 }
 
 enum OutputState {
@@ -221,24 +229,26 @@ enum OutputState {
 }
 
 impl FileOutputStream {
-    pub fn write_at(file: &File, position: u64) -> Self {
+    pub fn write_at(file: &File, position: u64, max_write_size: usize) -> Self {
         Self {
             file: file.clone(),
             mode: FileOutputMode::Position(position),
             state: OutputState::Ready,
+            max_write_size,
         }
     }
 
-    pub fn append(file: &File) -> Self {
+    pub fn append(file: &File, max_write_size: usize) -> Self {
         Self {
             file: file.clone(),
             mode: FileOutputMode::Append,
             state: OutputState::Ready,
+            max_write_size,
         }
     }
 
     fn blocking_write(
-        file: &cap_std::fs::File,
+        file: &std::fs::File,
         mut buf: Bytes,
         mode: FileOutputMode,
     ) -> io::Result<usize> {
@@ -246,7 +256,7 @@ impl FileOutputStream {
             FileOutputMode::Position(mut p) => {
                 let mut total = 0;
                 loop {
-                    let nwritten = sys::write_at_cursor_unspecified(file, buf.as_ref(), p)?;
+                    let nwritten = primitives::write_at_cursor_unspecified(file, buf.as_ref(), p)?;
                     // afterwards buf contains [nwritten, len):
                     let _ = buf.split_to(nwritten);
                     p += nwritten as u64;
@@ -260,7 +270,7 @@ impl FileOutputStream {
             FileOutputMode::Append => {
                 let mut total = 0;
                 loop {
-                    let nwritten = sys::append_cursor_unspecified(file, buf.as_ref())?;
+                    let nwritten = primitives::append_cursor_unspecified(file, buf.as_ref())?;
                     let _ = buf.split_to(nwritten);
                     total += nwritten;
                     if buf.is_empty() {
@@ -273,15 +283,16 @@ impl FileOutputStream {
     }
 }
 
-// FIXME: configurable? determine from how much space left in file?
-const FILE_WRITE_CAPACITY: usize = 1024 * 1024;
-
 #[async_trait::async_trait]
 impl OutputStream for FileOutputStream {
     fn write(&mut self, buf: Bytes) -> Result<(), StreamError> {
         match self.state {
-            OutputState::Ready => {}
+            OutputState::Ready if buf.len() <= self.max_write_size => {}
+            OutputState::Ready => {
+                return Err(StreamError::Trap(format_err!("write exceeded budget")));
+            }
             OutputState::Closed => return Err(StreamError::Closed),
+            OutputState::Waiting(_) if buf.is_empty() => return Ok(()),
             OutputState::Waiting(_) | OutputState::Error(_) => {
                 // a write is pending - this call was not permitted
                 return Err(StreamError::Trap(format_err!(
@@ -346,7 +357,7 @@ impl OutputStream for FileOutputStream {
     }
     fn check_write(&mut self) -> Result<usize, StreamError> {
         match self.state {
-            OutputState::Ready => Ok(FILE_WRITE_CAPACITY),
+            OutputState::Ready => Ok(self.max_write_size),
             OutputState::Closed => Err(StreamError::Closed),
             OutputState::Error(_) => match mem::replace(&mut self.state, OutputState::Closed) {
                 OutputState::Error(e) => Err(StreamError::LastOperationFailed(e.into())),

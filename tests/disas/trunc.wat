@@ -9,10 +9,10 @@
 )
 ;; wasm[0]::function[0]:
 ;;       movq    8(%rdi), %r10
-;;       movq    0x18(%r10), %r10
+;;       movq    0x10(%r10), %r10
 ;;       addq    $0x40, %r10
 ;;       cmpq    %rsp, %r10
-;;       ja      0x2d4
+;;       ja      0x2ea
 ;;   15: pushq   %rbp
 ;;       movq    %rsp, %rbp
 ;;       subq    $0x20, %rsp
@@ -24,7 +24,7 @@
 ;;       jne     0x102
 ;;   3a: movq    %r13, %rdi
 ;;       movdqu  (%rsp), %xmm0
-;;       callq   0x249
+;;       callq   0x25f
 ;;       movabsq $13830554455654793216, %rax
 ;;       movq    %rax, %xmm1
 ;;       ucomisd %xmm0, %xmm1
@@ -55,21 +55,21 @@
 ;;       retq
 ;;   d4: movl    $6, %esi
 ;;   d9: movq    %r13, %rdi
-;;   dc: callq   0x276
+;;   dc: callq   0x28c
 ;;   e1: movq    %r13, %rdi
-;;   e4: callq   0x2a7
+;;   e4: callq   0x2bd
 ;;   e9: ud2
 ;;   eb: movl    $6, %esi
 ;;   f0: movq    %r13, %rdi
-;;   f3: callq   0x276
+;;   f3: callq   0x28c
 ;;   f8: movq    %r13, %rdi
-;;   fb: callq   0x2a7
+;;   fb: callq   0x2bd
 ;;  100: ud2
 ;;  102: movl    $8, %esi
 ;;  107: movq    %r13, %rdi
-;;  10a: callq   0x276
+;;  10a: callq   0x28c
 ;;  10f: movq    %r13, %rdi
-;;  112: callq   0x2a7
+;;  112: callq   0x2bd
 ;;  117: ud2
 ;;  119: ud2
 ;;  11b: ud2

@@ -1,6 +1,6 @@
 use anyhow::{Ok, Result, bail, format_err};
 use cranelift_isle::{
-    ast::{self, AttrKind, AttrTarget, Def, Ident, Model, ModelType, Modifies, SpecOp},
+    ast::{self, AttrKind, AttrTarget, Def, Ident, Lanes, Model, ModelType, Modifies, SpecOp},
     lexer::Pos,
     sema::{ReturnKind, RuleId, Sym, Term, TermEnv, TermId, TypeEnv, TypeId},
 };
@@ -50,6 +50,8 @@ pub enum ExprKind {
 
     // Get the width of a bitvector
     WidthOf(Expr),
+    // Get the number of lanes of a bitvector
+    LanesOf(Expr),
 
     // Boolean operations
     Not(Expr),
@@ -165,6 +167,9 @@ pub enum ExprKind {
     Match(Expr, Vec<Arm>),
     // Let bindings
     Let(Vec<(Ident, Expr)>, Expr),
+
+    // Lane mapping: (binders, body, reduction)
+    LaneMap(Vec<(Ident, Expr)>, Expr, Lanes),
     // With scope.
     With(Vec<Ident>, Expr),
     // Macro definition.
@@ -342,6 +347,7 @@ impl ExprKind {
                 SpecOp::Int2BV => binary_expr!(ExprKind::Int2BV, args, pos),
                 SpecOp::BV2Nat => unary_expr!(ExprKind::BV2Nat, args, pos),
                 SpecOp::WidthOf => unary_expr!(ExprKind::WidthOf, args, pos),
+                SpecOp::LanesOf => unary_expr!(ExprKind::LanesOf, args, pos),
                 SpecOp::ToFP => binary_expr!(ExprKind::ToFP, args, pos),
                 SpecOp::ToFPUnsigned => binary_expr!(ExprKind::ToFPUnsigned, args, pos),
                 SpecOp::ToFPFromFP => binary_expr!(ExprKind::ToFPFromFP, args, pos),
@@ -418,6 +424,19 @@ impl ExprKind {
                     .collect();
                 let body = expr_from_ast(body);
                 ExprKind::Let(defs, body)
+            }
+            ast::SpecExpr::LaneMap {
+                binders,
+                body,
+                reduce,
+                pos: _,
+            } => {
+                let binders = binders
+                    .iter()
+                    .map(|(ident, x)| (ident.clone(), expr_from_ast(x)))
+                    .collect();
+                let body = expr_from_ast(body);
+                ExprKind::LaneMap(binders, body, *reduce)
             }
             ast::SpecExpr::With {
                 decls,
@@ -592,6 +611,9 @@ pub struct Macro {
     pub body: Expr,
 }
 
+/// Type instantiation sets for a term, each gated on a set of tags.
+pub type TaggedInstantiations = Vec<(Vec<String>, Vec<Signature>)>;
+
 pub struct SpecEnv {
     /// Specification for the given term.
     pub term_spec: HashMap<TermId, Spec>,
@@ -608,6 +630,12 @@ pub struct SpecEnv {
     // Type instantiations for the given term.
     pub term_instantiations: HashMap<TermId, Vec<Signature>>,
 
+    /// Additional type instantiations for the given term, each gated on a set
+    /// of tags. They apply only when the run excludes none of their tags, so
+    /// that expensive instantiations can be reserved for runs that ask for
+    /// them (for example, by leaving `slow` out of the exclusions).
+    pub tagged_term_instantiations: HashMap<TermId, TaggedInstantiations>,
+
     /// Rules for which priority is significant.
     pub priority: HashSet<RuleId>,
 
@@ -616,6 +644,8 @@ pub struct SpecEnv {
 
     /// Model for the given type.
     pub type_model: HashMap<TypeId, Compound>,
+    /// Widths from `(bv (w1 w2 ...))` models.
+    pub type_model_widths: HashMap<TypeId, Vec<usize>>,
 
     /// Value for the given constant.
     pub const_value: HashMap<Sym, Expr>,
@@ -632,9 +662,11 @@ impl SpecEnv {
             chain: HashSet::new(),
             term_tags: HashMap::new(),
             term_instantiations: HashMap::new(),
+            tagged_term_instantiations: HashMap::new(),
             priority: HashSet::new(),
             rule_tags: HashMap::new(),
             type_model: HashMap::new(),
+            type_model_widths: HashMap::new(),
             const_value: HashMap::new(),
             macros: HashMap::new(),
         };
@@ -745,6 +777,9 @@ impl SpecEnv {
         );
         self.type_model
             .insert(type_id, Compound::from_ast(model_type));
+        if let ModelType::BitVecOneOf(widths) = model_type {
+            self.type_model_widths.insert(type_id, widths.clone());
+        }
     }
 
     fn collect_state(&mut self, defs: &[Def]) -> Result<()> {
@@ -798,7 +833,15 @@ impl SpecEnv {
                     Some(form) => form_signature[&form.0].clone(),
                     None => inst.signatures.iter().map(Signature::from_ast).collect(),
                 };
-                self.term_instantiations.insert(term_id, sigs);
+                if inst.tags.is_empty() {
+                    self.term_instantiations.insert(term_id, sigs);
+                } else {
+                    let tags = inst.tags.iter().map(|tag| tag.0.clone()).collect();
+                    self.tagged_term_instantiations
+                        .entry(term_id)
+                        .or_default()
+                        .push((tags, sigs));
+                }
             }
         }
     }
@@ -901,7 +944,8 @@ impl SpecEnv {
     ) -> Result<()> {
         for (term_id, spec) in &self.term_spec {
             let term = &termenv.terms[term_id.index()];
-            if !Self::term_returns_option(term, tyenv) {
+            // An extractor's requires are assumed, so only constructors apply.
+            if !term.has_constructor() || !Self::term_returns_option(term, tyenv) {
                 continue;
             }
             if !spec.requires.is_empty() {
@@ -926,11 +970,7 @@ impl SpecEnv {
         }
 
         // Extractor
-        if term.has_extractor() {
-            return true;
-        }
-
-        false
+        term.has_extractor()
     }
 
     fn check_for_chained_terms_with_spec(&self) {
@@ -974,16 +1014,31 @@ impl SpecEnv {
     }
 
     /// Lookup instantiations for the given term, with any named types resolved.
+    ///
+    /// Tagged instantiation sets contribute only when `excluded_tags` contains
+    /// none of their tags.
     pub fn resolve_term_instantiations(
         &self,
         term_id: &TermId,
         tyenv: &TypeEnv,
+        excluded_tags: &HashSet<String>,
     ) -> Result<Vec<Signature>> {
-        let Some(sigs) = self.term_instantiations.get(term_id) else {
+        let untagged = self.term_instantiations.get(term_id);
+        let tagged = self.tagged_term_instantiations.get(term_id);
+        if untagged.is_none() && tagged.is_none() {
             return Ok(Vec::new());
-        };
+        }
 
-        sigs.iter()
+        untagged
+            .into_iter()
+            .flatten()
+            .chain(
+                tagged
+                    .into_iter()
+                    .flatten()
+                    .filter(|(tags, _)| !tags.iter().any(|tag| excluded_tags.contains(tag)))
+                    .flat_map(|(_, sigs)| sigs),
+            )
             .map(|sig| self.resolve_signature(sig, tyenv))
             .collect::<Result<_>>()
     }

@@ -15,16 +15,16 @@ use wasmtime::{
 };
 use wasmtime_wasi::{WasiCtx, WasiCtxView, WasiView, p2::pipe::MemoryOutputPipe};
 use wasmtime_wasi_http::{
-    WasiHttpCtx,
+    Error, RequestOptions, WasiBody, WasiHttpCtx, WasiHttpCtxView, WasiHttpHooks, WasiHttpView,
     io::TokioIo,
     p2::bindings::http::types::{ErrorCode, Scheme},
-    p2::body::HyperOutgoingBody,
-    p2::types::{HostFutureIncomingResponse, IncomingResponse, OutgoingRequestConfig},
-    p2::{HttpResult, WasiHttpCtxView, WasiHttpHooks, WasiHttpView},
 };
 
 type RequestSender = Arc<
-    dyn Fn(hyper::Request<HyperOutgoingBody>, OutgoingRequestConfig) -> HostFutureIncomingResponse
+    dyn Fn(
+            hyper::Request<WasiBody>,
+            Option<RequestOptions>,
+        ) -> Result<http::Response<WasiBody>, Error>
         + Send
         + Sync,
 >;
@@ -38,6 +38,7 @@ struct Ctx {
     hooks: MyHttpHooks,
 }
 
+#[derive(Clone)]
 struct MyHttpHooks {
     send_request: Option<RequestSender>,
     rejected_authority: Option<String>,
@@ -65,27 +66,46 @@ impl WasiHttpView for Ctx {
 impl WasiHttpHooks for MyHttpHooks {
     fn send_request(
         &mut self,
-        request: hyper::Request<HyperOutgoingBody>,
-        config: OutgoingRequestConfig,
-    ) -> HttpResult<HostFutureIncomingResponse> {
-        if let Some(rejected_authority) = &self.rejected_authority {
-            let authority = request.uri().authority().map(ToString::to_string).unwrap();
-            if &authority == rejected_authority {
-                return Err(ErrorCode::HttpRequestDenied.into());
+        request: http::Request<WasiBody>,
+        config: Option<RequestOptions>,
+        _io: Box<dyn Future<Output = Result<(), Error>> + Send>,
+    ) -> Box<
+        dyn Future<
+                Output = Result<
+                    (
+                        http::Response<WasiBody>,
+                        Box<dyn Future<Output = Result<(), Error>> + Send>,
+                    ),
+                    Error,
+                >,
+            > + Send,
+    > {
+        let me = self.clone();
+        Box::new(async move {
+            if let Some(rejected_authority) = &me.rejected_authority {
+                let authority = request.uri().authority().map(ToString::to_string).unwrap();
+                if &authority == rejected_authority {
+                    return Err(Error::HttpRequestDenied);
+                }
             }
-        }
-        if let Some(send_request) = self.send_request.clone() {
-            Ok(send_request(request, config))
-        } else {
-            Ok(wasmtime_wasi_http::p2::default_send_request(
-                request, config,
-            ))
-        }
+            if let Some(send_request) = me.send_request.clone() {
+                let res = send_request(request, config)?;
+                Ok((
+                    res.map(BodyExt::boxed_unsync),
+                    Box::new(async { Ok(()) }) as Box<dyn Future<Output = _> + Send>,
+                ))
+            } else {
+                let (res, io) = wasmtime_wasi_http::default_send_request(request, config).await?;
+                Ok((res.map(BodyExt::boxed_unsync), Box::new(io)))
+            }
+        })
     }
 
-    fn is_forbidden_header(&mut self, name: &hyper::header::HeaderName) -> bool {
-        wasmtime_wasi_http::DEFAULT_FORBIDDEN_HEADERS.contains(name)
-            || name.as_str() == "custom-forbidden-header"
+    fn forbidden_header_filter(&mut self) -> wasmtime_wasi_http::ForbiddenHeaderFilter {
+        Arc::new(|name| {
+            wasmtime_wasi_http::DEFAULT_FORBIDDEN_HEADERS.contains(name)
+                || name.as_str() == "custom-forbidden-header"
+        })
     }
 }
 
@@ -111,6 +131,46 @@ fn store(engine: &Engine, server: &Server) -> Store<Ctx> {
     };
 
     Store::new(&engine, ctx)
+}
+
+/// A `send_request` which doesn't touch the network: it responds with an empty
+/// `200 OK` right away and sends each chunk of body data it's handed (up to an
+/// error, if any) to the returned receiver.
+///
+/// The receiver is closed once the returned `RequestSender` and every request
+/// body it was handed have been dropped.
+fn recording_send_request() -> (RequestSender, std::sync::mpsc::Receiver<Bytes>) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let send_request: RequestSender = Arc::new(move |request: hyper::Request<WasiBody>, _opts| {
+        let mut body = request.into_body();
+        let tx = tx.clone();
+        tokio::spawn(async move {
+            while let Some(Ok(frame)) = body.frame().await {
+                if let Ok(data) = frame.into_data() {
+                    let _ = tx.send(data);
+                }
+            }
+        });
+        Ok(hyper::Response::new(
+            Empty::new().map_err(|e| match e {}).boxed_unsync(),
+        ))
+    });
+    (send_request, rx)
+}
+
+/// Asserts that of a body declaring `content-length: 5`, of which the guest
+/// wrote `abc` and then tried to write more, only `abc` was handed over to be
+/// sent.
+///
+/// This must be called after the store holding the `RequestSender` has been
+/// dropped, otherwise it blocks forever.
+fn assert_content_length_excess_not_sent(received: std::sync::mpsc::Receiver<Bytes>) {
+    let received: Vec<u8> = received.iter().flatten().collect();
+    assert_eq!(
+        str::from_utf8(&received).unwrap(),
+        "abc",
+        "bytes past `content-length` were sent"
+    );
 }
 
 impl Drop for Ctx {
@@ -292,37 +352,23 @@ async fn do_wasi_http_hash_all(override_send_request: bool) -> Result<()> {
 
         move |request: http::request::Parts| {
             if let (Method::GET, Some(body)) = (request.method, bodies.get(request.uri.path())) {
-                Ok::<_, wasmtime::Error>(hyper::Response::new(body::full(Bytes::copy_from_slice(
+                Ok(hyper::Response::new(body::full(Bytes::copy_from_slice(
                     body.as_bytes(),
                 ))))
             } else {
                 Ok(hyper::Response::builder()
                     .status(StatusCode::METHOD_NOT_ALLOWED)
-                    .body(body::empty())?)
+                    .body(body::empty())
+                    .map_err(wasmtime_wasi_http::p2::http_request_error)?)
             }
         }
     };
 
     let send_request = if override_send_request {
-        Some(Arc::new(
-            move |request: hyper::Request<HyperOutgoingBody>,
-                  OutgoingRequestConfig {
-                      between_bytes_timeout,
-                      ..
-                  }| {
-                let response = handle(request.into_parts().0).map(|resp| {
-                    Ok(IncomingResponse {
-                        resp: resp.map(|body| {
-                            body.map_err(wasmtime_wasi_http::p2::hyper_response_error)
-                                .boxed_unsync()
-                        }),
-                        worker: None,
-                        between_bytes_timeout,
-                    })
-                });
-                HostFutureIncomingResponse::ready(response)
-            },
-        ) as RequestSender)
+        Some(Arc::new(move |request: hyper::Request<WasiBody>, _opts| {
+            handle(request.into_parts().0)
+                .map(|resp| resp.map(|body| body.map_err(|e| e.into()).boxed_unsync()))
+        }) as RequestSender)
     } else {
         let server = async move {
             loop {
@@ -579,32 +625,22 @@ async fn wasi_http_without_port() -> Result<()> {
 
     // Intercept the outgoing request to verify the authority has no port and
     // return a synthetic response. This avoids depending on external network.
-    let send_request: RequestSender = Arc::new(
-        |request: hyper::Request<HyperOutgoingBody>,
-         OutgoingRequestConfig {
-             between_bytes_timeout,
-             ..
-         }| {
-            let authority = request.uri().authority().expect("request has authority");
-            assert!(
-                authority.port().is_none(),
-                "expected no port in authority, got: {authority}"
-            );
-            let resp = Ok(Ok(IncomingResponse {
-                resp: hyper::Response::builder()
-                    .status(StatusCode::OK)
-                    .body(
-                        body::full(Bytes::from("ok"))
-                            .map_err(wasmtime_wasi_http::p2::hyper_response_error)
-                            .boxed_unsync(),
-                    )
-                    .unwrap(),
-                worker: None,
-                between_bytes_timeout,
-            }));
-            HostFutureIncomingResponse::ready(resp)
-        },
-    );
+    let send_request: RequestSender = Arc::new(|request: hyper::Request<WasiBody>, _opts| {
+        let authority = request.uri().authority().expect("request has authority");
+        assert!(
+            authority.port().is_none(),
+            "expected no port in authority, got: {authority}"
+        );
+        let resp = hyper::Response::builder()
+            .status(StatusCode::OK)
+            .body(
+                body::full(Bytes::from("ok"))
+                    .map_err(|e| e.into())
+                    .boxed_unsync(),
+            )
+            .unwrap();
+        Ok(resp)
+    });
 
     let response = run_wasi_http(
         test_programs_artifacts::P2_API_PROXY_FORWARD_REQUEST_COMPONENT,

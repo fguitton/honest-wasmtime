@@ -87,7 +87,7 @@ pub fn bounds_check_and_compute_addr(
         BoundsCheck::StaticOffset {
             offset,
             access_size,
-        } => bounds_check_field_access(builder, env, heap, index, offset, access_size, trap),
+        } => bounds_check_field_access(builder, env, heap, index, offset, None, access_size, trap),
 
         BoundsCheck::StaticObjectField {
             offset,
@@ -108,6 +108,7 @@ pub fn bounds_check_and_compute_addr(
                     heap,
                     index,
                     0,
+                    None,
                     object_size,
                     trap,
                 ) {
@@ -120,7 +121,7 @@ pub fn bounds_check_and_compute_addr(
             }
 
             // Otherwise, bounds check just this one field's access.
-            bounds_check_field_access(builder, env, heap, index, offset, access_size, trap)
+            bounds_check_field_access(builder, env, heap, index, offset, None, access_size, trap)
         }
 
         // Compute the index of the end of the object, bounds check that and get
@@ -136,19 +137,6 @@ pub fn bounds_check_and_compute_addr(
             assert_eq!(builder.func.dfg.value_type(object_size), ir::types::I32);
 
             let index_and_object_size = builder.ins().uadd_overflow_trap(index, object_size, trap);
-            let ptr_just_after_obj = match bounds_check_field_access(
-                builder,
-                env,
-                heap,
-                index_and_object_size,
-                0,
-                0,
-                trap,
-            ) {
-                Reachable(v) => v,
-                u @ Unreachable => return u,
-            };
-
             let backwards_offset = builder.ins().isub(object_size, offset);
             let backwards_offset = cast_index_to_pointer_ty(
                 backwards_offset,
@@ -158,8 +146,16 @@ pub fn bounds_check_and_compute_addr(
                 trap,
             );
 
-            let field_ptr = builder.ins().isub(ptr_just_after_obj, backwards_offset);
-            Reachable(field_ptr)
+            bounds_check_field_access(
+                builder,
+                env,
+                heap,
+                index_and_object_size,
+                0,
+                Some(backwards_offset),
+                0,
+                trap,
+            )
         }
     }
 }
@@ -170,6 +166,7 @@ fn bounds_check_field_access(
     heap: &HeapData,
     index: ir::Value,
     offset: u32,
+    backwards_offset: Option<ir::Value>,
     access_size: u8,
     trap: ir::TrapCode,
 ) -> Reachability<ir::Value> {
@@ -311,6 +308,7 @@ fn bounds_check_field_access(
             env.pointer_type(),
             index,
             offset,
+            backwards_offset,
         ));
     }
 
@@ -323,13 +321,14 @@ fn bounds_check_field_access(
             env.pointer_type(),
             index,
             offset,
+            backwards_offset,
         ));
     }
 
     // Special case for when we can rely on virtual memory, the minimum
     // byte size of this memory fits within the memory reservation, and
     // memory isn't allowed to move. In this situation we know that
-    // memory will statically not grow beyond `memory_reservation` so we
+    // memory will statically not grow beyond `memory_reservation`
     // and we know that memory from 0 to that limit is guaranteed to be
     // valid or trap. Here we effectively assume that the dynamic size
     // of linear memory is its maximal value, `memory_reservation`, and
@@ -344,7 +343,15 @@ fn bounds_check_field_access(
     // Since we have to emit explicit bounds checks, we might as well be
     // precise, not rely on the virtual memory subsystem at all, and not
     // factor in the guard pages here.
+    //
+    // Note that this is not applicable to imported memories. The minimum size
+    // of an imported memory's type is only a lower bound on the actual
+    // memory's minimum size, which may be larger than `memory_reservation`.
+    // In that situation the actual memory's allocation is larger than
+    // `memory_reservation` and accesses beyond `memory_reservation` may be
+    // in-bounds.
     if can_use_virtual_memory
+        && !heap.imported
         && heap.memory.minimum_byte_size().unwrap_or(u64::MAX) <= memory_reservation
         && !heap.memory.memory_may_move(&memory_tunables)
         && memory_reservation >= offset_and_size
@@ -365,6 +372,7 @@ fn bounds_check_field_access(
             heap,
             index,
             offset,
+            backwards_offset,
             oob_behavior,
             oob,
             trap,
@@ -390,6 +398,7 @@ fn bounds_check_field_access(
             heap,
             index,
             offset,
+            backwards_offset,
             oob_behavior,
             oob,
             trap,
@@ -430,6 +439,7 @@ fn bounds_check_field_access(
             heap,
             index,
             offset,
+            backwards_offset,
             oob_behavior,
             oob,
             trap,
@@ -455,6 +465,7 @@ fn bounds_check_field_access(
             heap,
             index,
             offset,
+            backwards_offset,
             oob_behavior,
             oob,
             trap,
@@ -480,6 +491,7 @@ fn bounds_check_field_access(
         heap,
         index,
         offset,
+        backwards_offset,
         oob_behavior,
         oob,
         trap,
@@ -589,6 +601,7 @@ fn explicit_check_oob_condition_and_compute_addr(
     heap: &HeapData,
     index: ir::Value,
     offset: u32,
+    backwards_offset: Option<ir::Value>,
     oob_behavior: OobBehavior,
     // The `i8` boolean value that is non-zero when the heap access is out of
     // bounds (and therefore we should trap) and is zero when the heap access is
@@ -601,7 +614,14 @@ fn explicit_check_oob_condition_and_compute_addr(
     }
     let addr_ty = env.pointer_type();
 
-    let mut addr = compute_addr(&mut builder.cursor(), heap, addr_ty, index, offset);
+    let mut addr = compute_addr(
+        &mut builder.cursor(),
+        heap,
+        addr_ty,
+        index,
+        offset,
+        backwards_offset,
+    );
 
     if let OobBehavior::ExplicitTrapAndSpectreGuard = oob_behavior {
         let null = builder.ins().iconst(addr_ty, 0);
@@ -645,18 +665,28 @@ fn explicit_check_oob_condition_and_compute_addr(
 /// * `addr_ty` - the host's pointer type
 /// * `index` - the raw wasm index, of type `addr_ty`
 /// * `offset` - a static offset to add to `index`
+/// * `backwards_offset` - an optional dynamic offset, of type `addr_ty`, to
+///   subtract from the address
 pub fn compute_addr(
     pos: &mut FuncCursor,
     heap: &HeapData,
     addr_ty: ir::Type,
     index: ir::Value,
     offset: u32,
+    backwards_offset: Option<ir::Value>,
 ) -> ir::Value {
     debug_assert_eq!(pos.func.dfg.value_type(index), addr_ty);
 
     let vmctx = vmctx(pos);
     let heap_base = heap.base.emit(pos, vmctx);
-    let base_and_index = pos.ins().iadd(heap_base, index);
+    let mut base_and_index = pos.ins().iadd(heap_base, index);
+
+    // NB: Like the static offset below, this subtraction must happen *before*
+    // the `select_spectre_guard`, if any, so that an out-of-bounds access
+    // faults on NULL.
+    if let Some(backwards_offset) = backwards_offset {
+        base_and_index = pos.ins().isub(base_and_index, backwards_offset);
+    }
 
     if offset == 0 {
         base_and_index

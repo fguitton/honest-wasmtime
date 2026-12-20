@@ -29,6 +29,19 @@ use core::alloc::Layout;
 /// enabled.
 pub const POISON: u8 = 0b00001111;
 
+/// The bit within a `VMDrcHeader`'s reserved bits that is the mark
+/// bit. Collectively, this bit in all the heap's objects' headers implements
+/// the precise-stack-roots set.
+pub const DRC_HEADER_MARK_BIT: u32 = 1 << 0;
+
+/// The bit within a `VMDrcHeader`'s reserved bits that is the
+/// in-the-over-approximated-stack-roots list bit.
+pub const DRC_HEADER_IN_OVER_APPROX_LIST_BIT: u32 = 1 << 1;
+
+/// The minimum length the over-approximated-stack-roots list must reach
+/// before a read barrier considers forcing a GC.
+pub const DRC_MIN_OVER_APPROX_STACK_ROOTS_GC_THRESHOLD: i64 = 1024;
+
 /// Assert a condition, but only when `gc_zeal` is enabled.
 #[macro_export]
 macro_rules! gc_assert {
@@ -503,19 +516,14 @@ impl VMGcKind {
 
     /// Convert the given value into a `VMGcKind` by masking off the unused
     /// bottom bits.
+    ///
+    /// Returns `None` if the remaining bits do not name a kind, which most
+    /// callers must be prepared for, since these values come out of the
+    /// untrusted GC heap.
     #[inline]
-    pub fn from_high_bits_of_u32(val: u32) -> VMGcKind {
+    pub fn from_high_bits_of_u32(val: u32) -> Option<VMGcKind> {
         let masked = val & Self::MASK;
-        let result = Self::try_from_u32(masked)
-            .unwrap_or_else(|| panic!("invalid `VMGcKind`: {masked:#032b}"));
-
-        let poison_kind = u32::from_le_bytes([POISON, POISON, POISON, POISON]) & VMGcKind::MASK;
-        debug_assert_ne!(
-            masked, poison_kind,
-            "No valid `VMGcKind` should overlap with the poison pattern"
-        );
-
-        result
+        Self::try_from_u32(masked)
     }
 
     /// Does this kind match the other kind?
@@ -552,7 +560,13 @@ impl VMGcKind {
 #[cfg(test)]
 mod tests {
     use super::VMGcKind::*;
-    use crate::prelude::*;
+    use super::*;
+
+    #[test]
+    fn poison_is_not_a_kind() {
+        let poison = u32::from_le_bytes([POISON, POISON, POISON, POISON]);
+        assert!(VMGcKind::from_high_bits_of_u32(poison).is_none());
+    }
 
     #[test]
     fn kind_matches() {

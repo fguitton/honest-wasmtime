@@ -1,7 +1,8 @@
 use crate::runtime::vm::{FuncRefTableId, GcHeap, GcStore, I31, SendSyncPtr};
-use crate::store::AutoAssertNoGc;
+use crate::store::{AutoAssertNoGc, StoreOpaque};
 use crate::{
-    AnyRef, ExnRef, ExternRef, Func, HeapType, Result, StorageType, Val, ValType, bail_bug,
+    AnyRef, ExnRef, ExternRef, Func, HeapTopType, Result, StorageType, Unrooted, Val, ValType,
+    bail_bug,
 };
 use core::fmt;
 use core::marker;
@@ -10,38 +11,7 @@ use wasmtime_core::truncate::{truncate_i32_to_i8, truncate_i32_to_i16};
 use wasmtime_environ::packed_option::ReservedValue;
 use wasmtime_environ::{VMGcKind, VMSharedTypeIndex};
 
-/// The common header for all objects allocated in a GC heap.
-///
-/// This header is shared across all collectors, although particular collectors
-/// may always add their own trailing fields to this header for all of their own
-/// GC objects.
-///
-/// This is a bit-packed structure that logically has the following fields:
-///
-/// ```ignore
-/// struct VMGcHeader {
-///     // Highest 5 bits.
-///     kind: VMGcKind,
-///
-///     // 27 bits available for the `GcRuntime` to make use of however it sees fit.
-///     reserved: u27,
-///
-///     // The `VMSharedTypeIndex` for this GC object, if it isn't an
-///     // `externref` (or an `externref` re-wrapped as an `anyref`). `None` is
-///     // represented with `VMSharedTypeIndex::reserved_value()`.
-///     ty: Option<VMSharedTypeIndex>,
-/// }
-/// ```
-#[repr(C, align(8))]
-#[derive(Debug, Clone, Copy)]
-pub struct VMGcHeader {
-    /// The object's `VMGcKind` and 27 bits of space reserved for however the GC
-    /// sees fit to use it.
-    kind: u32,
-
-    /// The object's type index.
-    ty: VMSharedTypeIndex,
-}
+pub use crate::runtime::vm::vmcontext::VMGcHeader;
 
 unsafe impl GcHeapObject for VMGcHeader {
     #[inline]
@@ -72,8 +42,19 @@ impl VMGcHeader {
     }
 
     /// Get the kind of GC object that this is.
-    pub fn kind(&self) -> VMGcKind {
+    ///
+    /// Returns `None` if this header does not name a valid kind, since headers
+    /// come out of the untrusted GC heap.
+    pub fn kind(&self) -> Option<VMGcKind> {
         VMGcKind::from_high_bits_of_u32(self.kind)
+    }
+
+    /// Is this object's kind valid and a subtype of `kind`?
+    ///
+    /// False for a header whose kind bits do not name a valid kind, since
+    /// headers come out of the untrusted GC heap.
+    pub fn matches_kind(&self, kind: VMGcKind) -> bool {
+        self.kind().is_some_and(|k| k.matches(kind))
     }
 
     /// Get the reserved 26 bits in this header.
@@ -218,6 +199,23 @@ impl VMGcRef {
         VMGcRef(raw)
     }
 
+    /// View the raw bits of a GC reference that is held outside of the GC's
+    /// knowledge -- that is, without a root and without having run any clone
+    /// barrier -- as a borrowed `VMGcRef`.
+    ///
+    /// This is how an [`Unrooted`](crate::Unrooted) reference, which must be
+    /// `Copy` and so cannot hold a `VMGcRef` itself, lends out the object it
+    /// refers to.
+    pub fn from_frozen_raw_u32(raw: &NonZeroU32) -> &VMGcRef {
+        const _: () = {
+            assert!(core::mem::size_of::<VMGcRef>() == core::mem::size_of::<NonZeroU32>());
+            assert!(core::mem::align_of::<VMGcRef>() == core::mem::align_of::<NonZeroU32>());
+        };
+        // SAFETY: `VMGcRef` is a `#[repr(transparent)]` wrapper around a
+        // `NonZeroU32`, as the assertions above double-check.
+        unsafe { &*(raw as *const NonZeroU32).cast::<VMGcRef>() }
+    }
+
     /// Construct a new `VMGcRef` from an unboxed 31-bit integer.
     #[inline]
     pub fn from_i31(val: I31) -> Self {
@@ -250,6 +248,7 @@ impl VMGcRef {
     /// Get this GC reference as a u32 index into its GC heap.
     ///
     /// Panics when called for `i31ref`s.
+    #[inline]
     pub fn heap_index(&self) -> Result<NonZeroU32> {
         if self.is_i31() {
             bail_bug!("attempted to get heap index of i31")
@@ -412,7 +411,7 @@ impl VMGcRef {
     #[inline]
     pub fn is_extern_ref(&self, gc_heap: &(impl GcHeap + ?Sized)) -> bool {
         self.gc_header(gc_heap)
-            .map_or(false, |h| h.kind().matches(VMGcKind::ExternRef))
+            .map_or(false, |h| h.matches_kind(VMGcKind::ExternRef))
     }
 
     /// Is this `VMGcRef` an `anyref`?
@@ -421,16 +420,18 @@ impl VMGcRef {
         self.is_i31()
             || self
                 .gc_header(gc_heap)
-                .map_or(false, |h| h.kind().matches(VMGcKind::AnyRef))
+                .map_or(false, |h| h.matches_kind(VMGcKind::AnyRef))
     }
 
-    pub fn read_val(
-        &self,
-        store: &mut AutoAssertNoGc,
-        ty: &StorageType,
-        offset: u32,
-    ) -> Result<Val> {
-        let data = store.require_gc_store_mut()?.gc_object_data(self)?;
+    /// Read a value of the given `StorageType` at `offset` within this
+    /// object.
+    ///
+    /// `i8` and `i16` values are zero-extended into `Val::I32(_)`s, and GC
+    /// references are read as `Unrooted` references, so this needs only shared
+    /// access to the store.
+    pub fn read_val(&self, store: &StoreOpaque, ty: &StorageType, offset: u32) -> Result<Val> {
+        let gc_store = store.require_gc_store()?;
+        let data = gc_store.gc_object_data(self)?;
         Ok(match ty {
             StorageType::I8 => Val::I32(data.read_u8(offset)?.into()),
             StorageType::I16 => Val::I32(data.read_u16(offset)?.into()),
@@ -439,32 +440,27 @@ impl VMGcRef {
             StorageType::ValType(ValType::F32) => Val::F32(data.read_u32(offset)?),
             StorageType::ValType(ValType::F64) => Val::F64(data.read_u64(offset)?),
             StorageType::ValType(ValType::V128) => Val::V128(data.read_v128(offset)?),
-            StorageType::ValType(ValType::Ref(r)) => match r.heap_type().top() {
-                HeapType::Extern => {
-                    let raw = data.read_u32(offset)?;
-                    Val::ExternRef(ExternRef::_from_raw(store, raw))
+            StorageType::ValType(ValType::Ref(r)) => {
+                let raw = data.read_u32(offset)?;
+                match r.heap_type().top() {
+                    HeapTopType::Extern => {
+                        Val::from(Unrooted::<ExternRef>::from_raw_u32(store, raw))
+                    }
+                    HeapTopType::Any => Val::from(Unrooted::<AnyRef>::from_raw_u32(store, raw)),
+                    HeapTopType::Exn => Val::from(Unrooted::<ExnRef>::from_raw_u32(store, raw)),
+                    HeapTopType::Func => {
+                        let func_ref_id = match FuncRefTableId::from_raw(raw) {
+                            Some(id) => id,
+                            None => bail_bug!("bad FuncRefTableId"),
+                        };
+                        let func_ref = gc_store.func_ref_table.get_untyped(func_ref_id)?;
+                        Val::FuncRef(unsafe {
+                            func_ref.map(|p| Func::from_vm_func_ref(store.id(), p.as_non_null()))
+                        })
+                    }
+                    HeapTopType::Cont => bail_bug!("continuation references are unsupported"),
                 }
-                HeapType::Any => {
-                    let raw = data.read_u32(offset)?;
-                    Val::AnyRef(AnyRef::_from_raw(store, raw))
-                }
-                HeapType::Exn => {
-                    let raw = data.read_u32(offset)?;
-                    Val::ExnRef(ExnRef::_from_raw(store, raw))
-                }
-                HeapType::Func => {
-                    let func_ref_id = data.read_u32(offset)?;
-                    let func_ref_id = FuncRefTableId::from_raw(func_ref_id);
-                    let func_ref = store
-                        .unwrap_gc_store()
-                        .func_ref_table
-                        .get_untyped(func_ref_id)?;
-                    Val::FuncRef(unsafe {
-                        func_ref.map(|p| Func::from_vm_func_ref(store.id(), p.as_non_null()))
-                    })
-                }
-                otherwise => bail_bug!("not a top type: {otherwise:?}"),
-            },
+            }
         })
     }
 
@@ -478,16 +474,16 @@ impl VMGcRef {
         let gcstore = store.require_gc_store_mut()?;
         match val {
             Val::I32(i) if ty.is_i8() => gcstore
-                .gc_object_data(self)?
+                .gc_object_data_mut(self)?
                 .write_i8(offset, truncate_i32_to_i8(i)),
             Val::I32(i) if ty.is_i16() => gcstore
-                .gc_object_data(self)?
+                .gc_object_data_mut(self)?
                 .write_i16(offset, truncate_i32_to_i16(i)),
-            Val::I32(i) => gcstore.gc_object_data(self)?.write_i32(offset, i),
-            Val::I64(i) => gcstore.gc_object_data(self)?.write_i64(offset, i),
-            Val::F32(f) => gcstore.gc_object_data(self)?.write_u32(offset, f),
-            Val::F64(f) => gcstore.gc_object_data(self)?.write_u64(offset, f),
-            Val::V128(v) => gcstore.gc_object_data(self)?.write_v128(offset, v),
+            Val::I32(i) => gcstore.gc_object_data_mut(self)?.write_i32(offset, i),
+            Val::I64(i) => gcstore.gc_object_data_mut(self)?.write_i64(offset, i),
+            Val::F32(f) => gcstore.gc_object_data_mut(self)?.write_u32(offset, f),
+            Val::F64(f) => gcstore.gc_object_data_mut(self)?.write_u64(offset, f),
+            Val::V128(v) => gcstore.gc_object_data_mut(self)?.write_v128(offset, v),
 
             // NB: We don't need to do a write barrier when initializing a
             // field, because there is nothing being overwritten. Therefore, we
@@ -499,7 +495,7 @@ impl VMGcRef {
                 };
                 store
                     .require_gc_store_mut()?
-                    .gc_object_data(self)?
+                    .gc_object_data_mut(self)?
                     .write_u32(offset, x)
             }
             Val::AnyRef(x) => {
@@ -509,7 +505,7 @@ impl VMGcRef {
                 };
                 store
                     .require_gc_store_mut()?
-                    .gc_object_data(self)?
+                    .gc_object_data_mut(self)?
                     .write_u32(offset, x)
             }
             Val::ExnRef(x) => {
@@ -519,7 +515,7 @@ impl VMGcRef {
                 };
                 store
                     .require_gc_store_mut()?
-                    .gc_object_data(self)?
+                    .gc_object_data_mut(self)?
                     .write_u32(offset, x)
             }
 
@@ -528,7 +524,7 @@ impl VMGcRef {
                 let gcstore = store.require_gc_store_mut()?;
                 let id = unsafe { gcstore.func_ref_table.intern(f) };
                 gcstore
-                    .gc_object_data(self)?
+                    .gc_object_data_mut(self)?
                     .write_u32(offset, id.into_raw())
             }
             Val::ContRef(_) => {
@@ -548,7 +544,7 @@ impl VMGcRef {
         val: Val,
     ) -> Result<()> {
         let gcstore = store.require_gc_store_mut()?;
-        let data = gcstore.gc_object_data(self)?;
+        let data = gcstore.gc_object_data_mut(self)?;
         match val {
             Val::I32(i) if ty.is_i8() => data.write_i8(offset, truncate_i32_to_i8(i)),
             Val::I32(i) if ty.is_i16() => data.write_i16(offset, truncate_i32_to_i16(i)),
@@ -579,7 +575,7 @@ impl VMGcRef {
                 };
                 let store = store.require_gc_store_mut()?;
                 store.write_gc_ref(&mut gc_ref, e.as_ref())?;
-                let data = store.gc_object_data(self)?;
+                let data = store.gc_object_data_mut(self)?;
                 data.write_u32(offset, gc_ref.map_or(0, |r| r.as_raw_u32()))
             }
             Val::AnyRef(a) => {
@@ -591,7 +587,7 @@ impl VMGcRef {
                 };
                 let store = store.require_gc_store_mut()?;
                 store.write_gc_ref(&mut gc_ref, a.as_ref())?;
-                let data = store.gc_object_data(self)?;
+                let data = store.gc_object_data_mut(self)?;
                 data.write_u32(offset, gc_ref.map_or(0, |r| r.as_raw_u32()))
             }
             Val::ExnRef(e) => {
@@ -603,7 +599,7 @@ impl VMGcRef {
                 };
                 let store = store.require_gc_store_mut()?;
                 store.write_gc_ref(&mut gc_ref, e.as_ref())?;
-                let data = store.gc_object_data(self)?;
+                let data = store.gc_object_data_mut(self)?;
                 data.write_u32(offset, gc_ref.map_or(0, |r| r.as_raw_u32()))
             }
 
@@ -612,7 +608,7 @@ impl VMGcRef {
                 let gcstore = store.require_gc_store_mut()?;
                 let id = unsafe { gcstore.func_ref_table.intern(f) };
                 gcstore
-                    .gc_object_data(self)?
+                    .gc_object_data_mut(self)?
                     .write_u32(offset, id.into_raw())
             }
             Val::ContRef(_) => {
@@ -708,23 +704,23 @@ mod tests {
         let mut header = VMGcHeader::from_kind_and_index(kind, ty);
 
         assert_eq!(header.reserved_u26(), 0);
-        assert_eq!(header.kind(), kind);
+        assert_eq!(header.kind(), Some(kind));
         assert_eq!(header.ty(), Some(ty));
 
         header.set_reserved_u26(36);
         assert_eq!(header.reserved_u26(), 36);
-        assert_eq!(header.kind(), kind);
+        assert_eq!(header.kind(), Some(kind));
         assert_eq!(header.ty(), Some(ty));
 
         let max = (1 << 26) - 1;
         header.set_reserved_u26(max);
         assert_eq!(header.reserved_u26(), max);
-        assert_eq!(header.kind(), kind);
+        assert_eq!(header.kind(), Some(kind));
         assert_eq!(header.ty(), Some(ty));
 
         header.set_reserved_u26(0);
         assert_eq!(header.reserved_u26(), 0);
-        assert_eq!(header.kind(), kind);
+        assert_eq!(header.kind(), Some(kind));
         assert_eq!(header.ty(), Some(ty));
 
         let result = std::panic::catch_unwind(move || header.set_reserved_u26(max + 1));

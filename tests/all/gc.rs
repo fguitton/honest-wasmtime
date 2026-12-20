@@ -6,6 +6,7 @@ use std::sync::atomic::Ordering;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 use std::task::{Context, Poll};
 use wasmtime::*;
+use wasmtime_test_macros::wasmtime_test;
 
 struct SetFlagOnDrop(Arc<AtomicBool>);
 
@@ -65,7 +66,7 @@ fn smoke_test_gc_impl(use_epochs: bool) -> Result<()> {
 
         let r = ExternRef::new(&mut scope, SetFlagOnDrop(inner_dropped.clone()))?;
         {
-            let args = [Val::I32(5), Val::ExternRef(Some(r))];
+            let args = [Val::I32(5), Val::ExternRef(Some(r.into()))];
             func.call(&mut scope, &args, &mut [Val::I32(0)])?;
         }
 
@@ -115,7 +116,7 @@ fn wasm_dropping_refs() -> Result<()> {
     for _ in 0..4096 {
         let mut scope = RootScope::new(&mut store);
         let r = ExternRef::new(&mut scope, CountDrops(num_refs_dropped.clone()))?;
-        let args = [Val::ExternRef(Some(r))];
+        let args = [Val::ExternRef(Some(r.into()))];
         drop_ref.call(&mut scope, &args, &mut [])?;
     }
 
@@ -249,7 +250,7 @@ fn drop_externref_via_table_set() -> Result<()> {
         let bar = ExternRef::new(&mut scope, SetFlagOnDrop(bar_is_dropped.clone()))?;
 
         {
-            let args = vec![Val::ExternRef(Some(foo))];
+            let args = vec![Val::ExternRef(Some(foo.into()))];
             table_set.call(&mut scope, &args, &mut [])?;
         }
 
@@ -258,7 +259,7 @@ fn drop_externref_via_table_set() -> Result<()> {
         assert!(!bar_is_dropped.load(SeqCst));
 
         {
-            let args = vec![Val::ExternRef(Some(bar))];
+            let args = vec![Val::ExternRef(Some(bar.into()))];
             table_set.call(&mut scope, &args, &mut [])?;
         }
     }
@@ -342,7 +343,7 @@ fn table_drops_externref() -> Result<()> {
         let externref = ExternRef::new(&mut store, SetFlagOnDrop(flag.clone()))?;
         Table::new(
             &mut store,
-            TableType::new(RefType::EXTERNREF, 1, None),
+            TableType::new(RefType::EXTERNREF, 1, None)?,
             externref.into(),
         )?;
         drop(store);
@@ -844,7 +845,7 @@ fn table_fill_doesnt_leak() -> Result<()> {
         let x = ExternRef::new(&mut scope, SetFlagOnDrop(flag.clone()))?;
         let table = Table::new(
             &mut scope,
-            TableType::new(RefType::EXTERNREF, 10, Some(10)),
+            TableType::new(RefType::EXTERNREF, 10, Some(10))?,
             x.into(),
         )?;
         table.fill(&mut scope, 0, Ref::Extern(None), 10)?;
@@ -867,7 +868,7 @@ fn table_copy_doesnt_leak() -> Result<()> {
         let mut scope = RootScope::new(&mut store);
         let table = Table::new(
             &mut scope,
-            TableType::new(RefType::EXTERNREF, 10, Some(10)),
+            TableType::new(RefType::EXTERNREF, 10, Some(10))?,
             Ref::Extern(None),
         )?;
 
@@ -876,6 +877,34 @@ fn table_copy_doesnt_leak() -> Result<()> {
 
         Table::copy(&mut scope, &table, 0, &table, 5, 5)?;
     }
+
+    store.gc(None)?;
+    assert!(flag.load(SeqCst));
+    Ok(())
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn table_copy_without_root_scope_doesnt_leak() -> Result<()> {
+    let _ = env_logger::try_init();
+
+    let mut store = Store::<()>::default();
+    let flag = Arc::new(AtomicBool::new(false));
+
+    let table = Table::new(
+        &mut store,
+        TableType::new(RefType::EXTERNREF, 10, Some(10))?,
+        Ref::Extern(None),
+    )?;
+
+    {
+        let mut scope = RootScope::new(&mut store);
+        let x = ExternRef::new(&mut scope, SetFlagOnDrop(flag.clone()))?;
+        table.fill(&mut scope, 2, x.into(), 3)?;
+    }
+
+    Table::copy(&mut store, &table, 5, &table, 2, 3)?;
+    table.fill(&mut store, 0, Ref::Extern(None), 10)?;
 
     store.gc(None)?;
     assert!(flag.load(SeqCst));
@@ -894,7 +923,7 @@ fn table_set_doesnt_leak() -> Result<()> {
         let mut scope = RootScope::new(&mut store);
         let table = Table::new(
             &mut scope,
-            TableType::new(RefType::EXTERNREF, 10, Some(10)),
+            TableType::new(RefType::EXTERNREF, 10, Some(10))?,
             Ref::Extern(None),
         )?;
 
@@ -921,7 +950,7 @@ fn table_grow_doesnt_leak() -> Result<()> {
         let mut scope = RootScope::new(&mut store);
         let table = Table::new(
             &mut scope,
-            TableType::new(RefType::EXTERNREF, 10, Some(10)),
+            TableType::new(RefType::EXTERNREF, 10, Some(10))?,
             Ref::Extern(None),
         )?;
 
@@ -931,55 +960,6 @@ fn table_grow_doesnt_leak() -> Result<()> {
 
     store.gc(None)?;
     assert!(flag.load(SeqCst));
-    Ok(())
-}
-
-// This is a test that the argument to `table.init` is properly handled w.r.t.
-// write barriers and such. This doesn't use `SetFlagOnDrop` because that would
-// require initializing a table with an element initialized from a global and
-// the global keeps the externref alive regardless. Instead this has a small GC
-// heap and we continuously make more garbage than is in the heap and expect
-// this to work as when it triggers a GC everything prior should get cleaned up.
-#[test]
-#[cfg_attr(miri, ignore)]
-fn table_init_doesnt_leak() -> Result<()> {
-    const SIZE: u64 = 64 << 10;
-
-    let _ = env_logger::try_init();
-
-    let mut config = Config::new();
-    config.wasm_gc(true);
-    config.wasm_function_references(true);
-    config.memory_may_move(false);
-    config.memory_reservation(SIZE);
-    config.memory_reservation_for_growth(0);
-    let engine = Engine::new(&config)?;
-    let mut store = Store::new(&engine, ());
-
-    let module = Module::new(
-        store.engine(),
-        r#"
-            (module
-                (table 1 arrayref)
-
-                (type $a (array i31ref))
-
-                (func (export "run")
-                    i32.const 0
-                    i32.const 0
-                    i32.const 1
-                    table.init $e)
-                (elem $e arrayref (array.new $a (ref.i31 (i32.const 0)) (i32.const 200)))
-            )
-        "#,
-    )?;
-
-    let instance = Instance::new(&mut store, &module, &[])?;
-    let func = instance.get_typed_func::<(), ()>(&mut store, "run")?;
-    for _ in 0..200 {
-        func.call(&mut store, ())?;
-    }
-
     Ok(())
 }
 
@@ -1039,41 +1019,41 @@ fn ref_matches() -> Result<()> {
         (Ref::Any(None), RefType::ANYREF, true),
         (Ref::Func(None), RefType::ANYREF, false),
         // non-null structref
-        (Ref::Any(Some(s)), RefType::NULLFUNCREF, false),
-        (Ref::Any(Some(s)), func_ref_ty.clone(), false),
-        (Ref::Any(Some(s)), RefType::FUNCREF, false),
-        (Ref::Any(Some(s)), RefType::NULLEXTERNREF, false),
-        (Ref::Any(Some(s)), RefType::EXTERNREF, false),
-        (Ref::Any(Some(s)), RefType::NULLREF, false),
-        (Ref::Any(Some(s)), RefType::STRUCTREF, true),
-        (Ref::Any(Some(s)), RefType::ARRAYREF, false),
-        (Ref::Any(Some(s)), RefType::I31REF, false),
-        (Ref::Any(Some(s)), RefType::EQREF, true),
-        (Ref::Any(Some(s)), RefType::ANYREF, true),
+        (Ref::Any(Some(s.into())), RefType::NULLFUNCREF, false),
+        (Ref::Any(Some(s.into())), func_ref_ty.clone(), false),
+        (Ref::Any(Some(s.into())), RefType::FUNCREF, false),
+        (Ref::Any(Some(s.into())), RefType::NULLEXTERNREF, false),
+        (Ref::Any(Some(s.into())), RefType::EXTERNREF, false),
+        (Ref::Any(Some(s.into())), RefType::NULLREF, false),
+        (Ref::Any(Some(s.into())), RefType::STRUCTREF, true),
+        (Ref::Any(Some(s.into())), RefType::ARRAYREF, false),
+        (Ref::Any(Some(s.into())), RefType::I31REF, false),
+        (Ref::Any(Some(s.into())), RefType::EQREF, true),
+        (Ref::Any(Some(s.into())), RefType::ANYREF, true),
         // non-null arrayref
-        (Ref::Any(Some(a)), RefType::NULLFUNCREF, false),
-        (Ref::Any(Some(a)), func_ref_ty.clone(), false),
-        (Ref::Any(Some(a)), RefType::FUNCREF, false),
-        (Ref::Any(Some(a)), RefType::NULLEXTERNREF, false),
-        (Ref::Any(Some(a)), RefType::EXTERNREF, false),
-        (Ref::Any(Some(a)), RefType::NULLREF, false),
-        (Ref::Any(Some(a)), RefType::STRUCTREF, false),
-        (Ref::Any(Some(a)), RefType::ARRAYREF, true),
-        (Ref::Any(Some(a)), RefType::I31REF, false),
-        (Ref::Any(Some(a)), RefType::EQREF, true),
-        (Ref::Any(Some(a)), RefType::ANYREF, true),
+        (Ref::Any(Some(a.into())), RefType::NULLFUNCREF, false),
+        (Ref::Any(Some(a.into())), func_ref_ty.clone(), false),
+        (Ref::Any(Some(a.into())), RefType::FUNCREF, false),
+        (Ref::Any(Some(a.into())), RefType::NULLEXTERNREF, false),
+        (Ref::Any(Some(a.into())), RefType::EXTERNREF, false),
+        (Ref::Any(Some(a.into())), RefType::NULLREF, false),
+        (Ref::Any(Some(a.into())), RefType::STRUCTREF, false),
+        (Ref::Any(Some(a.into())), RefType::ARRAYREF, true),
+        (Ref::Any(Some(a.into())), RefType::I31REF, false),
+        (Ref::Any(Some(a.into())), RefType::EQREF, true),
+        (Ref::Any(Some(a.into())), RefType::ANYREF, true),
         // non-null i31ref
-        (Ref::Any(Some(i31)), RefType::NULLFUNCREF, false),
-        (Ref::Any(Some(i31)), func_ref_ty.clone(), false),
-        (Ref::Any(Some(i31)), RefType::FUNCREF, false),
-        (Ref::Any(Some(i31)), RefType::NULLEXTERNREF, false),
-        (Ref::Any(Some(i31)), RefType::EXTERNREF, false),
-        (Ref::Any(Some(i31)), RefType::NULLREF, false),
-        (Ref::Any(Some(i31)), RefType::STRUCTREF, false),
-        (Ref::Any(Some(i31)), RefType::ARRAYREF, false),
-        (Ref::Any(Some(i31)), RefType::I31REF, true),
-        (Ref::Any(Some(i31)), RefType::EQREF, true),
-        (Ref::Any(Some(i31)), RefType::ANYREF, true),
+        (Ref::Any(Some(i31.into())), RefType::NULLFUNCREF, false),
+        (Ref::Any(Some(i31.into())), func_ref_ty.clone(), false),
+        (Ref::Any(Some(i31.into())), RefType::FUNCREF, false),
+        (Ref::Any(Some(i31.into())), RefType::NULLEXTERNREF, false),
+        (Ref::Any(Some(i31.into())), RefType::EXTERNREF, false),
+        (Ref::Any(Some(i31.into())), RefType::NULLREF, false),
+        (Ref::Any(Some(i31.into())), RefType::STRUCTREF, false),
+        (Ref::Any(Some(i31.into())), RefType::ARRAYREF, false),
+        (Ref::Any(Some(i31.into())), RefType::I31REF, true),
+        (Ref::Any(Some(i31.into())), RefType::EQREF, true),
+        (Ref::Any(Some(i31.into())), RefType::ANYREF, true),
         // non-null funcref
         (Ref::Func(Some(f)), RefType::NULLFUNCREF, false),
         (Ref::Func(Some(f)), func_ref_ty.clone(), true),
@@ -1087,17 +1067,17 @@ fn ref_matches() -> Result<()> {
         (Ref::Func(Some(f)), RefType::EQREF, false),
         (Ref::Func(Some(f)), RefType::ANYREF, false),
         // non-null externref
-        (Ref::Extern(Some(e)), RefType::NULLFUNCREF, false),
-        (Ref::Extern(Some(e)), func_ref_ty.clone(), false),
-        (Ref::Extern(Some(e)), RefType::FUNCREF, false),
-        (Ref::Extern(Some(e)), RefType::NULLEXTERNREF, false),
-        (Ref::Extern(Some(e)), RefType::EXTERNREF, true),
-        (Ref::Extern(Some(e)), RefType::NULLREF, false),
-        (Ref::Extern(Some(e)), RefType::STRUCTREF, false),
-        (Ref::Extern(Some(e)), RefType::ARRAYREF, false),
-        (Ref::Extern(Some(e)), RefType::I31REF, false),
-        (Ref::Extern(Some(e)), RefType::EQREF, false),
-        (Ref::Extern(Some(e)), RefType::ANYREF, false),
+        (Ref::Extern(Some(e.into())), RefType::NULLFUNCREF, false),
+        (Ref::Extern(Some(e.into())), func_ref_ty.clone(), false),
+        (Ref::Extern(Some(e.into())), RefType::FUNCREF, false),
+        (Ref::Extern(Some(e.into())), RefType::NULLEXTERNREF, false),
+        (Ref::Extern(Some(e.into())), RefType::EXTERNREF, true),
+        (Ref::Extern(Some(e.into())), RefType::NULLREF, false),
+        (Ref::Extern(Some(e.into())), RefType::STRUCTREF, false),
+        (Ref::Extern(Some(e.into())), RefType::ARRAYREF, false),
+        (Ref::Extern(Some(e.into())), RefType::I31REF, false),
+        (Ref::Extern(Some(e.into())), RefType::EQREF, false),
+        (Ref::Extern(Some(e.into())), RefType::ANYREF, false),
     ] {
         let actual = val.matches_ty(&mut store, &ty)?;
         assert_eq!(
@@ -1105,56 +1085,6 @@ fn ref_matches() -> Result<()> {
             "{val:?} matches {ty:?}? expected {expected}, got {actual}"
         );
     }
-
-    Ok(())
-}
-
-#[test]
-#[cfg_attr(miri, ignore)]
-fn issue_9669() -> Result<()> {
-    let _ = env_logger::try_init();
-
-    let mut config = Config::new();
-    config.wasm_function_references(true);
-    config.wasm_gc(true);
-    config.collector(Collector::DeferredReferenceCounting);
-
-    let engine = Engine::new(&config)?;
-
-    let module = Module::new(
-        &engine,
-        r#"
-            (module
-                (type $empty (struct))
-                (type $thing (struct
-                    (field $field1 (ref $empty))
-                    (field $field2 (ref $empty))
-                ))
-
-                (func (export "run")
-                    (local $object (ref $thing))
-
-                    struct.new $empty
-                    struct.new $empty
-                    struct.new $thing
-
-                    local.tee $object
-                    struct.get $thing $field1
-                    drop
-
-                    local.get $object
-                    struct.get $thing $field2
-                    drop
-                )
-            )
-        "#,
-    )?;
-
-    let mut store = Store::new(&engine, ());
-    let instance = Instance::new(&mut store, &module, &[])?;
-
-    let func = instance.get_typed_func::<(), ()>(&mut store, "run")?;
-    func.call(&mut store, ())?;
 
     Ok(())
 }
@@ -1332,135 +1262,6 @@ fn drc_traces_the_correct_number_of_gc_refs_in_arrays() -> Result<()> {
     )?;
     let _instance = Instance::new(&mut store, &module, &[])?;
     store.gc(None)?;
-
-    Ok(())
-}
-
-// Regression test for a stack-map bug in `translate_per_element_copy` (used by
-// `array.copy` on arrays whose elements are GC references).
-//
-// The per-element loop derived raw `src_elem_addr` / `dst_elem_addr` pointers
-// once and used only those raw pointers inside the loop body. The source and
-// destination array gc-refs themselves were dead in CLIF inside the loop, so
-// they were absent from the stack maps at safe points there. Once the DRC
-// collector started firing `force_gc` from inside the read barrier (when the
-// over-approximated-stack-roots list grew past 1024 entries), a GC could run
-// mid-copy with neither array marked from any frame's stack map. Sweep could
-// then drop the arrays from OASR, freeing them and cascading dec-refs through
-// their elements, after which the rest of the copy read from freed memory.
-//
-// The fix passes the source and destination array gc-refs as block params
-// through the forward and backward iteration blocks so they stay live across
-// the per-element loop.
-#[test]
-#[cfg_attr(miri, ignore)]
-fn drc_array_copy_keeps_arrays_alive_across_in_loop_gc() -> Result<()> {
-    let _ = env_logger::try_init();
-
-    let mut config = Config::new();
-    config.wasm_function_references(true);
-    config.wasm_gc(true);
-    config.collector(Collector::DeferredReferenceCounting);
-    // Keep the GC heap small so allocations cycle back through the free
-    // list quickly. This dramatically increases the chance that any slot
-    // freed mid-copy will be reused before the test's verify pass reads
-    // from it, making the bug observable.
-    config.gc_heap_reservation(128 * 1024);
-    config.gc_heap_reservation_for_growth(0);
-
-    let engine = Engine::new(&config)?;
-    let mut store = Store::new(&engine, ());
-
-    let module = Module::new(
-        &engine,
-        r#"
-            (module
-                (import "wasmtime" "gc" (func $gc))
-                (type $box (struct (field i32)))
-                (type $arr (array (mut (ref null $box))))
-
-                ;; Put the `array.copy` in a helper function so the source
-                ;; and destination gc-refs are visibly dead in CLIF inside
-                ;; the per-element loop -- they are function parameters
-                ;; that are only used at the top of the function to compute
-                ;; the initial address.
-                (func $do_copy
-                    (param $src (ref null $arr))
-                    (param $dst (ref null $arr))
-                    (param $len i32)
-                    (array.copy $arr $arr
-                        (local.get $dst) (i32.const 0)
-                        (local.get $src) (i32.const 0)
-                        (local.get $len)))
-
-                (func (export "test") (result i32)
-                    (local $src (ref null $arr))
-                    (local $dst (ref null $arr))
-                    (local $i i32)
-                    (local $sum i32)
-
-                    ;; N=2048 > 1024 so the per-element read barrier
-                    ;; definitely fires `force_gc` during the copy.
-                    (local.set $src (array.new $arr (ref.null $box) (i32.const 2048)))
-                    (local.set $i (i32.const 0))
-                    (loop $fill
-                        (array.set $arr (local.get $src) (local.get $i)
-                            (struct.new $box (local.get $i)))
-                        (local.set $i (i32.add (local.get $i) (i32.const 1)))
-                        (br_if $fill (i32.lt_s (local.get $i) (i32.const 2048))))
-
-                    (local.set $dst (array.new $arr (ref.null $box) (i32.const 2048)))
-
-                    (call $gc)
-
-                    (call $do_copy (local.get $src) (local.get $dst) (i32.const 2048))
-
-                    ;; Drop the source local and force a GC so any
-                    ;; cascade-freed elements that should still be alive
-                    ;; via $dst would surface as either a trap (cast
-                    ;; failure / out-of-bounds) or wrong $dst contents.
-                    (local.set $src (ref.null $arr))
-                    (call $gc)
-
-                    ;; Heavily allocate to reuse any freed slots. Each
-                    ;; iteration allocates a $box with sentinel value -1;
-                    ;; if any element of $dst was a stale reference to a
-                    ;; cascade-freed $box, its slot gets reused here and
-                    ;; reading it back will see -1 rather than its
-                    ;; original index.
-                    (local.set $i (i32.const 0))
-                    (loop $churn
-                        (drop (struct.new $box (i32.const -1)))
-                        (local.set $i (i32.add (local.get $i) (i32.const 1)))
-                        (br_if $churn (i32.lt_s (local.get $i) (i32.const 4096))))
-
-                    (call $gc)
-
-                    (local.set $i (i32.const 0))
-                    (local.set $sum (i32.const 0))
-                    (loop $verify
-                        (local.set $sum
-                            (i32.add (local.get $sum)
-                                (struct.get $box 0
-                                    (array.get $arr (local.get $dst) (local.get $i)))))
-                        (local.set $i (i32.add (local.get $i) (i32.const 1)))
-                        (br_if $verify (i32.lt_s (local.get $i) (i32.const 2048))))
-
-                    (local.get $sum)))
-        "#,
-    )?;
-
-    let mut linker = Linker::new(&engine);
-    linker.func_wrap("wasmtime", "gc", |mut caller: Caller<_>| -> Result<()> {
-        caller.gc(None)?;
-        Ok(())
-    })?;
-    let instance = linker.instantiate(&mut store, &module)?;
-    let test = instance.get_typed_func::<(), i32>(&mut store, "test")?;
-    let result = test.call(&mut store, ())?;
-
-    // Sum of 0..2048 = 2048 * 2047 / 2.
-    assert_eq!(result, 2_096_128);
 
     Ok(())
 }
@@ -1710,145 +1511,6 @@ fn owned_rooted_lots_of_root_creation() -> Result<()> {
 
 #[test]
 #[cfg_attr(miri, ignore)]
-fn instantiate_global_init_oom() -> Result<()> {
-    let mut config = Config::new();
-    config.wasm_gc(true);
-    config.wasm_function_references(true);
-    config.memory_may_move(false);
-    config.memory_reservation(64 << 10);
-    config.memory_reservation_for_growth(0);
-    config.gc_heap_may_move(false);
-    config.gc_heap_reservation(64 << 10);
-    config.gc_heap_reservation_for_growth(0);
-    let engine = Engine::new(&config)?;
-    let mut store = Store::new(&engine, ());
-
-    let module = Module::new(
-        store.engine(),
-        r#"
-            (module
-                (table 100 arrayref)
-                (type $a (array i31ref))
-                (global (ref $a) (array.new_default $a (i32.const 10000000)))
-            )
-        "#,
-    )?;
-
-    Instance::new(&mut store, &module, &[])
-        .unwrap_err()
-        .downcast::<GcHeapOutOfMemory<()>>()?;
-
-    Ok(())
-}
-
-#[test]
-#[cfg_attr(miri, ignore)]
-fn elem_const_eval_oom() -> Result<()> {
-    let mut config = Config::new();
-    config.wasm_gc(true);
-    config.wasm_function_references(true);
-    config.memory_may_move(false);
-    config.memory_reservation(64 << 10);
-    config.memory_reservation_for_growth(0);
-    config.gc_heap_may_move(false);
-    config.gc_heap_reservation(64 << 10);
-    config.gc_heap_reservation_for_growth(0);
-    let engine = Engine::new(&config)?;
-    let mut store = Store::new(&engine, ());
-
-    let module = Module::new(
-        store.engine(),
-        r#"
-            (module
-                (type $a (array i31ref))
-                (elem arrayref
-                    (array.new_default $a (i32.const 100))
-                    (array.new_default $a (i32.const 10000))
-                    (array.new_default $a (i32.const 10000))
-                    (array.new_default $a (i32.const 10000))
-                    (array.new_default $a (i32.const 1000000))
-                )
-            )
-        "#,
-    )?;
-
-    Instance::new(&mut store, &module, &[])
-        .unwrap_err()
-        .downcast::<GcHeapOutOfMemory<()>>()?;
-
-    Ok(())
-}
-
-// The result of a `select` instruction with a GC reference type should be
-// declared as needing a stack map.
-#[test]
-#[cfg_attr(miri, ignore)]
-fn select_gc_ref_stack_map() -> Result<()> {
-    let _ = env_logger::try_init();
-
-    let mut config = Config::new();
-    config.wasm_function_references(true);
-    config.wasm_gc(true);
-    // Use pooling allocator with a tiny GC heap so that GC is triggered
-    // frequently and freed memory is reused quickly.
-    let mut pool = crate::small_pool_config();
-    pool.max_memory_size(1 << 16); // 64 KiB
-    config.allocation_strategy(pool);
-
-    let engine = Engine::new(&config)?;
-    let module = Module::new(
-        &engine,
-        r#"
-            (module
-                (type $pair (struct (field (mut i32))))
-                (type $arr (array (mut i8)))
-
-                (import "" "" (func $force_gc))
-
-                (func (export "test") (param $cond i32) (result i32)
-                    ;; The select result stays on the Wasm operand stack (never
-                    ;; stored in a local variable). If the new SSA value created
-                    ;; by select is not declared for stack maps, the GC will
-                    ;; free it.
-                    (select (result (ref null $pair))
-                        (struct.new $pair (i32.const 111))
-                        (ref.null $pair)
-                        (local.get $cond)
-                    )
-
-                    ;; This call is a safepoint. The select result is live
-                    ;; across it. The called function triggers GC which will
-                    ;; free the struct if it is incorrectly omitted from the
-                    ;; safepoint's stack map, and the new allocations would
-                    ;; overwrite the freed memory.
-                    (call $force_gc)
-
-                    (drop (struct.new $pair (i32.const 222)))
-
-                    ;; Use the select result. If it was incorrectly freed, then
-                    ;; this will have the wrong value.
-                    (struct.get $pair 0)
-                )
-            )
-        "#,
-    )?;
-
-    let mut store = Store::new(&engine, ());
-    let force_gc = Func::wrap(&mut store, |mut caller: Caller<'_, _>| {
-        caller.gc(None)?;
-        Ok(())
-    });
-    let instance = Instance::new(&mut store, &module, &[force_gc.into()])?;
-    let test = instance.get_typed_func::<(i32,), i32>(&mut store, "test")?;
-
-    let result = test.call(&mut store, (1,))?;
-    assert_eq!(result, 111);
-
-    Ok(())
-}
-
-#[test]
-#[cfg_attr(miri, ignore)]
 fn dropped_passive_elems_do_not_leak() -> Result<()> {
     let _ = env_logger::try_init();
 
@@ -1978,38 +1640,6 @@ fn pooling_gc_different_configs_rejected() -> Result<()> {
 
     assert!(Engine::new(&config).is_err());
 
-    Ok(())
-}
-
-#[test]
-#[cfg_attr(miri, ignore)]
-fn issue_13141_gc_heap_may_not_move() -> Result<()> {
-    let mut config = Config::new();
-    config.wasm_gc(true);
-    config.gc_heap_may_move(false);
-
-    let engine = Engine::new(&config)?;
-
-    let module = Module::new(
-        &engine,
-        r#"
-            (module
-                (type $a (array (mut i8)))
-
-                (global $g (mut (ref $a)) (array.new_default $a (i32.const 12)))
-
-                (func (export "array_get_nth") (param $p i32) (result i32)
-                    (array.get_u $a (global.get $g) (local.get $p))
-                )
-            )
-        "#,
-    )?;
-
-    let mut store = Store::new(&engine, ());
-    let instance = Instance::new(&mut store, &module, &[])?;
-    let array_get_nth = instance.get_typed_func::<i32, i32>(&mut store, "array_get_nth")?;
-    let result = array_get_nth.call(&mut store, 0)?;
-    assert_eq!(result, 0);
     Ok(())
 }
 
@@ -2214,6 +1844,56 @@ fn copying_collector_externref_survives_gc() -> Result<()> {
             .copied()
             .unwrap();
         assert_eq!(data, 42u32);
+    }
+    Ok(())
+}
+
+/// A host function that calls, via `Func::call`, another host function that
+/// collects must not cause the Wasm frames beneath them to be traced twice.
+#[test]
+#[cfg_attr(miri, ignore)]
+fn issue_14463_nested_host_call_gc_moves_object_once() -> Result<()> {
+    let _ = env_logger::try_init();
+    for collector in [Collector::Copying, Collector::DeferredReferenceCounting] {
+        let mut config = Config::new();
+        config.wasm_gc(true);
+        config.wasm_function_references(true);
+        config.collector(collector);
+
+        let engine = Engine::new(&config)?;
+
+        let module = Module::new(
+            &engine,
+            r#"
+                (module
+                    (type $s (struct (field i32)))
+                    (type $f (func))
+                    (table (export "t") 1 funcref)
+                    (global $g (mut (ref null $s)) (ref.null $s))
+                    (func (export "run") (result i32) (local $x (ref null $s))
+                        (local.set $x (struct.new $s (i32.const 7)))
+                        (global.set $g (local.get $x))
+                        (call_indirect (type $f) (i32.const 0))
+                        (ref.eq (local.get $x) (global.get $g))
+                    )
+                )
+            "#,
+        )?;
+
+        let mut store = Store::new(&engine, ());
+
+        let inner = Func::wrap(&mut store, |mut caller: Caller<'_, ()>| caller.gc(None));
+        let outer = Func::wrap(&mut store, move |mut caller: Caller<'_, ()>| {
+            inner.call(&mut caller, &[], &mut [])
+        });
+
+        let instance = Instance::new(&mut store, &module, &[])?;
+
+        let table = instance.get_table(&mut store, "t").unwrap();
+        table.set(&mut store, 0, Ref::Func(Some(outer)))?;
+
+        let run = instance.get_typed_func::<(), i32>(&mut store, "run")?;
+        assert_eq!(run.call(&mut store, ())?, 1, "collector = {collector:?}");
     }
     Ok(())
 }
@@ -2554,6 +2234,24 @@ fn anyref_ty_extern_converted() -> Result<()> {
     let any = AnyRef::convert_extern(&mut store, ext)?;
     let ty = any.ty(&store)?;
     assert!(matches!(ty, HeapType::Any));
+    Ok(())
+}
+
+#[test]
+fn externref_val_ty() -> Result<()> {
+    let mut store = gc_store()?;
+    let live = ExternRef::new(&mut store, 1u32)?;
+    let ty = Val::ExternRef(Some(live.into())).ty(&store)?;
+    assert!(ValType::eq(
+        &ty,
+        &ValType::Ref(RefType::new(false, HeapType::Extern))
+    ));
+
+    let unrooted = {
+        let mut scope = RootScope::new(&mut store);
+        ExternRef::new(&mut scope, 2u32)?
+    };
+    assert!(Val::ExternRef(Some(unrooted.into())).ty(&store).is_err());
     Ok(())
 }
 
@@ -3046,7 +2744,7 @@ fn typed_func_nonnull_returns_externref() -> Result<()> {
         ValType::Ref(RefType::new(false, HeapType::Extern)),
         Mutability::Const,
     );
-    let global = Global::new(&mut store, global_ty, Val::ExternRef(Some(ext)))?;
+    let global = Global::new(&mut store, global_ty, Val::ExternRef(Some(ext.into())))?;
     let instance = Instance::new(&mut store, &module, &[global.into()])?;
     let f = instance.get_typed_func::<(), Rooted<ExternRef>>(&mut store, "get")?;
     let ext2 = f.call(&mut store, ())?;
@@ -3401,7 +3099,7 @@ fn miri_gc_smoke_test() -> Result<()> {
             &engine,
             [FieldType::new(Mutability::Const, StorageType::I8)],
         )?;
-        let table_ty = TableType::new(RefType::ANYREF, 1, None);
+        let table_ty = TableType::new(RefType::ANYREF, 1, None)?;
         let global_ty = GlobalType::new(RefType::ANYREF.into(), Mutability::Var);
         let exn_ty = ExnType::new(&engine, [ValType::I32])?;
         let func_ty = FuncType::new(&engine, Some(ValType::I32), None);
@@ -3468,7 +3166,12 @@ fn miri_gc_smoke_test() -> Result<()> {
         store.gc(None)?;
 
         let assert_field_value = |store: &mut Store<_>, val: Val, field: i32| -> Result<()> {
-            let s = val.anyref().unwrap().unwrap().unwrap_struct(&store)?;
+            let s = val
+                .anyref()
+                .unwrap()
+                .unwrap()
+                .to_rooted(&mut *store)?
+                .unwrap_struct(&store)?;
             let f = s.field(store, 0)?;
             assert_eq!(f.unwrap_i32(), field);
             Ok(())
@@ -3789,106 +3492,596 @@ fn initial_size_larger_than_reservation() -> Result<()> {
     Ok(())
 }
 
+/// Under Winch, a frame holding the only reference to an `externref` across a
+/// collection must keep it alive. Runs under the barrier-free collectors that Winch supports.
 #[test]
 #[cfg_attr(miri, ignore)]
-fn array_fill_i64_gc_during_epoch() -> Result<()> {
-    gc_during_epoch(
-        r#"
-        (module
-          (type $arr (array (mut i64)))
-          (type $box (struct (field i32)))
-          (func (export "run") (param $n i32) (result i32)
-            (local $a (ref null $arr)) (local $i i32) (local $s i32)
-            (local.set $a (array.new_default $arr (local.get $n)))
-            ;; Keep the collector busy so it has something to move.
-            (drop (struct.new $box (i32.const 1)))
-            (array.fill $arr (local.get $a) (i32.const 0) (i64.const 7) (local.get $n))
-            (block $done (loop $l
-              (br_if $done (i32.ge_u (local.get $i) (local.get $n)))
-              (local.set $s (i32.add (local.get $s)
-                (i32.wrap_i64 (array.get $arr (local.get $a) (local.get $i)))))
-              (local.set $i (i32.add (local.get $i) (i32.const 1)))
-              (br $l)))
-            (local.get $s)))
-    "#,
-    )
+fn winch_externref_survives_gc_in_frame() -> Result<()> {
+    for collector in [Collector::Null, Collector::Copying] {
+        let mut config = Config::new();
+        config.gc_support(true);
+        config.strategy(Strategy::Winch);
+        config.collector(collector);
+        let Ok(engine) = Engine::new(&config) else {
+            return Ok(());
+        };
+        let module = Module::new(
+            &engine,
+            r#"
+            (module
+              (import "" "make" (func $make (result externref)))
+              (import "" "gc" (func $gc))
+              (func (export "hold") (result externref)
+                ;; the only reference to the object is on this frame's value
+                ;; stack while the collection runs
+                (call $make)
+                (call $gc)))
+            "#,
+        )?;
+        let mut store = Store::new(&engine, ());
+        let make = Func::wrap(
+            &mut store,
+            |mut cx: Caller<'_, ()>| -> Result<Option<Rooted<ExternRef>>> {
+                Ok(Some(ExternRef::new(&mut cx, 0xDECAFu32)?))
+            },
+        );
+        let gc = Func::wrap(&mut store, |mut cx: Caller<'_, ()>| {
+            let _ = cx.gc(None);
+        });
+        let instance = Instance::new(&mut store, &module, &[make.into(), gc.into()])?;
+        let hold = instance.get_typed_func::<(), Option<Rooted<ExternRef>>>(&mut store, "hold")?;
+        let out = hold.call(&mut store, ())?.expect("must not be null");
+        let got = out
+            .data(&store)?
+            .and_then(|d| d.downcast_ref::<u32>().copied());
+        assert_eq!(
+            got,
+            Some(0xDECAF),
+            "externref did not survive GC under {collector:?}"
+        );
+    }
+    Ok(())
 }
 
-#[test]
-#[cfg_attr(miri, ignore)]
-fn array_new_gc_during_epoch() -> Result<()> {
-    gc_during_epoch(
+/// Typed null selects retain a valid reference representation across a GC call.
+#[wasmtime_test(
+    strategies(only(Winch)),
+    collectors(All),
+    wasm_features(reference_types)
+)]
+fn typed_select_null_across_gc(config: &mut Config) -> Result<()> {
+    let engine = Engine::new(config)?;
+    let module = Module::new(
+        &engine,
         r#"
-        (module
-          (type $box (struct (field i32)))
-          (type $arr (array (mut (ref null $box))))
-          (func (export "run") (param $n i32) (result i32)
-            (local $a (ref null $arr)) (local $i i32) (local $s i32)
-            (local.set $a (array.new $arr (struct.new $box (i32.const 7)) (local.get $n)))
-            (block $done (loop $l
-              (br_if $done (i32.ge_u (local.get $i) (local.get $n)))
-              (local.set $s (i32.add (local.get $s)
-                (struct.get $box 0 (ref.as_non_null
-                  (array.get $arr (local.get $a) (local.get $i))))))
-              (local.set $i (i32.add (local.get $i) (i32.const 1)))
-              (br $l)))
-            (local.get $s)))
-    "#,
-    )
-}
-
-#[test]
-#[cfg_attr(miri, ignore)]
-fn array_copy_gc_during_epoch() -> Result<()> {
-    gc_during_epoch(
-        r#"
-        (module
-          (type $box (struct (field i32)))
-          (type $arr (array (mut (ref null $box))))
-          (func (export "run") (param $n i32) (result i32)
-            (local $a (ref null $arr)) (local $b (ref null $arr))
-            (local $i i32) (local $s i32)
-            (local.set $a (array.new_default $arr (local.get $n)))
-            (local.set $b (array.new_default $arr (local.get $n)))
-            (array.fill $arr (local.get $b) (i32.const 0)
-                        (struct.new $box (i32.const 7)) (local.get $n))
-            (array.copy $arr $arr (local.get $a) (i32.const 0)
-                                  (local.get $b) (i32.const 0) (local.get $n))
-            (block $done (loop $l
-              (br_if $done (i32.ge_u (local.get $i) (local.get $n)))
-              (local.set $s (i32.add (local.get $s)
-                (struct.get $box 0 (ref.as_non_null
-                  (array.get $arr (local.get $a) (local.get $i))))))
-              (local.set $i (i32.add (local.get $i) (i32.const 1)))
-              (br $l)))
-            (local.get $s)))
-    "#,
-    )
-}
-
-fn gc_during_epoch(wat: &str) -> Result<()> {
-    let mut config = Config::new();
-    config.epoch_interruption(true);
-    let engine = Engine::new(&config)?;
-    let module = Module::new(&engine, wat)?;
-
-    let mut store = Store::new(&engine, ());
-    store.set_epoch_deadline(1);
-    store.epoch_deadline_callback(|mut caller| {
-        caller.gc(None)?;
-        Ok(UpdateDeadline::Continue(0))
+            (module
+              (import "" "gc" (func $gc))
+              (func (export "select-null") (param i32) (result externref)
+                ref.null extern
+                ref.null extern
+                local.get 0
+                select (result externref)
+                call $gc))
+            "#,
+    )?;
+    let mut store = Store::new(&engine, 0usize);
+    let gc = Func::wrap(&mut store, |mut cx: Caller<'_, usize>| -> Result<()> {
+        cx.gc(None)?;
+        *cx.data_mut() += 1;
+        Ok(())
     });
-    engine.increment_epoch();
+    let instance = Instance::new(&mut store, &module, &[gc.into()])?;
+    let select =
+        instance.get_typed_func::<i32, Option<Rooted<ExternRef>>>(&mut store, "select-null")?;
+    for cond in [0, 1] {
+        assert!(select.call(&mut store, cond)?.is_none());
+    }
+    assert_eq!(*store.data(), 2, "GC calls did not run");
+    Ok(())
+}
 
+/// A typed select must keep a live externref in the call-site stack map even
+/// when its unselected operand is null.
+#[wasmtime_test(
+    strategies(only(Winch)),
+    collectors(All),
+    wasm_features(reference_types)
+)]
+fn typed_select_preserves_externref_across_gc(config: &mut Config) -> Result<()> {
+    let engine = Engine::new(config)?;
+    let module = Module::new(
+        &engine,
+        r#"
+            (module
+              (import "" "make" (func $make (result externref)))
+              (import "" "gc" (func $gc))
+
+              (func (export "control") (result externref)
+                call $make
+                call $gc)
+
+              (func (export "selected") (result externref)
+                call $make
+                ref.null extern
+                i32.const 1
+                select (result externref)
+                call $gc))
+            "#,
+    )?;
+    let mut store = Store::new(&engine, ());
+    let make = Func::wrap(
+        &mut store,
+        |mut cx: Caller<'_, ()>| -> Result<Option<Rooted<ExternRef>>> {
+            Ok(Some(ExternRef::new(&mut cx, 0xDECAFu32)?))
+        },
+    );
+    let gc = Func::wrap(&mut store, |mut cx: Caller<'_, ()>| cx.gc(None));
+    let instance = Instance::new(&mut store, &module, &[make.into(), gc.into()])?;
+    for export in ["control", "selected"] {
+        let func = instance.get_typed_func::<(), Option<Rooted<ExternRef>>>(&mut store, export)?;
+        let result = func.call(&mut store, ())?.expect("reference became null");
+        let data = result
+            .data(&store)?
+            .and_then(|value| value.downcast_ref::<u32>().copied());
+        assert_eq!(data, Some(0xDECAF), "{export}");
+    }
+    Ok(())
+}
+
+/// The write barrier's decrement chain releases an object once a global stops
+/// holding the last reference to it.
+#[test]
+#[cfg_attr(miri, ignore)]
+fn winch_drc_write_barrier_drops_old_global_value() -> Result<()> {
+    let mut config = Config::new();
+    config.gc_support(true);
+    config.strategy(Strategy::Winch);
+    config.collector(Collector::DeferredReferenceCounting);
+    let Ok(engine) = Engine::new(&config) else {
+        return Ok(());
+    };
+    let module = Module::new(
+        &engine,
+        r#"
+        (module
+          (global $g (mut externref) (ref.null extern))
+          (func (export "set") (param externref)
+            (global.set $g (local.get 0))))
+        "#,
+    )?;
+    let mut store = Store::new(&engine, ());
     let instance = Instance::new(&mut store, &module, &[])?;
-    let f = instance.get_typed_func::<u32, u32>(&mut store, "run")?;
+    let set = instance.get_func(&mut store, "set").unwrap();
 
-    let n = 100;
-    for i in 0..5 {
-        match f.call(&mut store, n) {
-            Ok(got) => assert_eq!(got, 7 * n, "iteration {i} read back {got}"),
-            Err(e) => panic!("iteration {i} failed: {e:?}"),
+    let dropped = Arc::new(AtomicBool::new(false));
+    {
+        let mut scope = RootScope::new(&mut store);
+        let r = ExternRef::new(&mut scope, SetFlagOnDrop(dropped.clone()))?;
+        set.call(&mut scope, &[Val::ExternRef(Some(r.into()))], &mut [])?;
+    }
+
+    // The global holds the only reference; nothing may be dropped yet.
+    store.gc(None)?;
+    assert!(!dropped.load(SeqCst));
+
+    // Overwriting the global decrements the count to zero and releases the
+    // old value.
+    set.call(&mut store, &[Val::ExternRef(None)], &mut [])?;
+    store.gc(None)?;
+    assert!(dropped.load(SeqCst));
+
+    Ok(())
+}
+
+/// The read barrier holds a count for references entering the stack, so
+/// overwriting their last long-lived home cannot free them out from under
+/// the frame that loaded them.
+#[test]
+#[cfg_attr(miri, ignore)]
+fn winch_drc_read_barrier_keeps_loaded_ref_alive() -> Result<()> {
+    let mut config = Config::new();
+    config.gc_support(true);
+    config.strategy(Strategy::Winch);
+    config.collector(Collector::DeferredReferenceCounting);
+    let Ok(engine) = Engine::new(&config) else {
+        return Ok(());
+    };
+    let module = Module::new(
+        &engine,
+        r#"
+        (module
+          (import "" "gc" (func $gc))
+          (global $g (mut externref) (ref.null extern))
+          (func (export "set") (param externref)
+            (global.set $g (local.get 0)))
+          (func (export "swap") (result externref)
+            (local $tmp externref)
+            (local.set $tmp (global.get $g))
+            (global.set $g (ref.null extern))
+            (call $gc)
+            (local.get $tmp)))
+        "#,
+    )?;
+    let mut store = Store::new(&engine, ());
+    let gc = Func::wrap(&mut store, |mut cx: Caller<'_, ()>| {
+        let _ = cx.gc(None);
+    });
+    let instance = Instance::new(&mut store, &module, &[gc.into()])?;
+    let set = instance.get_func(&mut store, "set").unwrap();
+    let swap = instance.get_typed_func::<(), Option<Rooted<ExternRef>>>(&mut store, "swap")?;
+
+    {
+        let mut scope = RootScope::new(&mut store);
+        let r = ExternRef::new(&mut scope, 0xDECAFu32)?;
+        set.call(&mut scope, &[Val::ExternRef(Some(r.into()))], &mut [])?;
+    }
+
+    // Settle the deferred unroot so the global truly holds the last count.
+    store.gc(None)?;
+
+    // `swap` loads the reference onto the stack, overwrites the global, and
+    // collects while the stack copy is live.
+    let out = swap.call(&mut store, ())?.expect("must not be null");
+    let got = out
+        .data(&store)?
+        .and_then(|d| d.downcast_ref::<u32>().copied());
+    assert_eq!(got, Some(0xDECAF));
+
+    Ok(())
+}
+
+/// An `externref` may wrap an unboxed i31 created through the host API. Such
+/// values do not have reference counts and must bypass both DRC barriers.
+#[test]
+#[cfg_attr(miri, ignore)]
+fn winch_drc_i31_wrapped_as_externref_skips_global_barriers() -> Result<()> {
+    let mut config = Config::new();
+    config.gc_support(true);
+    config.strategy(Strategy::Winch);
+    config.collector(Collector::DeferredReferenceCounting);
+    let Ok(engine) = Engine::new(&config) else {
+        return Ok(());
+    };
+    let module = Module::new(
+        &engine,
+        r#"
+        (module
+          (global $g (mut externref) (ref.null extern))
+          (func (export "set") (param externref)
+            local.get 0
+            global.set $g)
+          (func (export "get") (result externref)
+            global.get $g))
+        "#,
+    )?;
+    let mut store = Store::new(&engine, ());
+    let instance = Instance::new(&mut store, &module, &[])?;
+    let set = instance.get_func(&mut store, "set").unwrap();
+    let get = instance.get_func(&mut store, "get").unwrap();
+
+    let anyref = AnyRef::from_i31(&mut store, I31::wrapping_u32(0x1234));
+    let externref = ExternRef::convert_any(&mut store, anyref)?;
+    set.call(
+        &mut store,
+        &[Val::ExternRef(Some(externref.into()))],
+        &mut [],
+    )?;
+
+    let mut results = [Val::null_extern_ref()];
+    get.call(&mut store, &[], &mut results)?;
+    let externref = results[0]
+        .unwrap_externref()
+        .expect("global.get returned null");
+    let externref = externref.to_rooted(&mut store)?;
+    let anyref = AnyRef::convert_extern(&mut store, externref)?;
+    assert_eq!(anyref.unwrap_i31(&store)?.get_u32(), 0x1234);
+
+    // Replacing the i31-backed externref exercises the old-value side of the
+    // write barrier as well.
+    set.call(&mut store, &[Val::null_extern_ref()], &mut [])?;
+    Ok(())
+}
+
+/// Growing the over-approximated-stack-roots list to its threshold forces a
+/// collection from the read barrier and preserves the reference whose load
+/// triggered that collection.
+#[test]
+#[cfg_attr(miri, ignore)]
+fn winch_drc_read_barrier_forces_gc_at_threshold() -> Result<()> {
+    let mut config = Config::new();
+    config.gc_support(true);
+    config.strategy(Strategy::Winch);
+    config.collector(Collector::DeferredReferenceCounting);
+    let Ok(engine) = Engine::new(&config) else {
+        return Ok(());
+    };
+
+    let num_refs = wasmtime_environ::DRC_MIN_OVER_APPROX_STACK_ROOTS_GC_THRESHOLD as usize;
+    let mut wat = "(module\n".to_string();
+    for i in 0..num_refs {
+        wat.push_str(&format!(
+            r#"(global $g{i} (export "g{i}") (mut externref) (ref.null extern))
+"#,
+        ));
+    }
+    wat.push_str("(func (export \"drain\")\n");
+    for i in 0..num_refs {
+        wat.push_str(&format!(
+            "(drop (global.get $g{i}))\n(global.set $g{i} (ref.null extern))\n"
+        ));
+    }
+    wat.push_str("))");
+
+    let module = Module::new(&engine, &wat)?;
+    let mut store = Store::new(&engine, ());
+    let instance = Instance::new(&mut store, &module, &[])?;
+    let dropped = Arc::new(AtomicUsize::new(0));
+
+    {
+        let mut scope = RootScope::new(&mut store);
+        for i in 0..num_refs {
+            let gc_ref = ExternRef::new(&mut scope, CountDrops(dropped.clone()))?;
+            let global = instance
+                .get_global(&mut scope, &format!("g{i}"))
+                .expect("global must be exported");
+            global.set(&mut scope, Val::ExternRef(Some(gc_ref.into())))?;
         }
     }
+
+    // Settle the host roots. Each global is now the only long-lived home for
+    // its reference.
+    store.gc(None)?;
+    assert_eq!(dropped.load(SeqCst), 0);
+
+    let drain = instance.get_typed_func::<(), ()>(&mut store, "drain")?;
+    drain.call(&mut store, ())?;
+
+    // The final global.get reaches the threshold and forces a collection.
+    // The preceding references are no longer on the stack or in globals, but
+    // the triggering reference is still live in the global.get result slot.
+    assert_eq!(dropped.load(SeqCst), num_refs - 1);
+
+    // The triggering reference becomes collectible after `drain` returns.
+    store.gc(None)?;
+    assert_eq!(dropped.load(SeqCst), num_refs);
+
+    Ok(())
+}
+
+/// Reference values crossing the ABI boundary in every position: stack-passed
+/// externref params and multi-value externref results (more than fit in registers)
+#[test]
+#[cfg_attr(miri, ignore)]
+fn winch_ref_params_and_results_across_gc() -> Result<()> {
+    for (nparams, nresults) in [(12, 12), (2, 12), (12, 3), (12, 1)] {
+        let params = "externref ".repeat(nparams);
+        let results = "externref ".repeat(nresults);
+        let gets: String = (0..nresults)
+            .map(|i| format!("(local.get {})", i % nparams))
+            .collect();
+        let wat = format!(
+            r#"(module
+              (import "" "gc" (func $gc))
+              (func (export "hold") (param {params}) (result {results})
+                (call $gc)
+                {gets}))"#
+        );
+        for collector in [Collector::Null, Collector::Copying] {
+            let mut config = Config::new();
+            config.gc_support(true);
+            config.strategy(Strategy::Winch);
+            config.collector(collector);
+            let Ok(engine) = Engine::new(&config) else {
+                return Ok(());
+            };
+            let module = Module::new(&engine, &wat)?;
+            let mut store = Store::new(&engine, ());
+            let gc = Func::wrap(&mut store, |mut cx: Caller<'_, ()>| {
+                let _ = cx.gc(None);
+            });
+            let instance = Instance::new(&mut store, &module, &[gc.into()])?;
+            let hold = instance.get_func(&mut store, "hold").unwrap();
+            let args: Vec<Val> = (0..nparams as u32)
+                .map(|i| Ok(Val::ExternRef(Some(ExternRef::new(&mut store, i)?.into()))))
+                .collect::<Result<_>>()?;
+            let mut outs = vec![Val::null_extern_ref(); nresults];
+            hold.call(&mut store, &args, &mut outs)?;
+            for (i, v) in outs.iter().enumerate() {
+                let id = v
+                    .unwrap_externref()
+                    .expect("result became null")
+                    .unwrap_unrooted()
+                    .data(&store)?
+                    .and_then(|d| d.downcast_ref::<u32>().copied());
+                assert_eq!(
+                    id,
+                    Some((i % nparams) as u32),
+                    "result {i} corrupted under {collector:?} ({nparams}p/{nresults}r)"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn table_fill_null_barriers_ok() -> Result<()> {
+    for collector in [Collector::Copying, Collector::DeferredReferenceCounting] {
+        eprintln!("collector: {collector:?}");
+        let engine = Engine::new(Config::new().collector(collector).table_lazy_init(false))?;
+        let module = Module::new(
+            &engine,
+            r#"
+                (module
+                    (table $t (export "t") 1 (ref null extern))
+                    (func (export "fill") (param i32) (param i32)
+                        (table.fill $t (local.get 0) (ref.null extern) (local.get 1)))
+                )
+            "#,
+        )?;
+
+        let mut store = Store::new(&engine, ());
+        let instance = Instance::new(&mut store, &module, &[])?;
+        let fill = instance.get_typed_func::<(u32, u32), ()>(&mut store, "fill")?;
+        let table = instance.get_table(&mut store, "t").unwrap();
+
+        let flag = Arc::new(AtomicBool::new(false));
+
+        {
+            let mut scope = RootScope::new(&mut store);
+            let r = ExternRef::new(&mut scope, SetFlagOnDrop(flag.clone()))?;
+            table.set(&mut scope, 0, r.into())?;
+        }
+
+        assert!(!flag.load(SeqCst));
+        store.gc(None)?;
+        assert!(!flag.load(SeqCst));
+
+        fill.call(&mut store, (0, 1))?;
+        store.gc(None)?;
+        assert!(flag.load(SeqCst));
+    }
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn manually_grow_gc_heap() -> Result<()> {
+    let engine = Engine::default();
+    let mut store = Store::new(&engine, ());
+    assert_eq!(store.gc_heap_capacity(), 0);
+    store.gc_heap_grow(1)?;
+    assert_eq!(store.gc_heap_capacity(), 1 << 16);
+    store.gc_heap_grow(1)?;
+    assert_eq!(store.gc_heap_capacity(), 2 << 16);
+    store.gc_heap_grow_async(1).await?;
+    assert_eq!(store.gc_heap_capacity(), 4 << 16);
+    Ok(())
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn downcast_owned_rooted_does_not_outlive_owned_root() -> Result<()> {
+    let mut store = gc_store()?;
+    let struct_ty = StructType::new(
+        store.engine(),
+        [FieldType::new(Mutability::Const, ValType::I32.into())],
+    )?;
+    let struct_pre = StructRefPre::new(&mut store, struct_ty);
+    let array_ty = ArrayType::new(
+        store.engine(),
+        FieldType::new(Mutability::Const, ValType::I32.into()),
+    );
+    let array_pre = ArrayRefPre::new(&mut store, array_ty);
+
+    let mut scope = RootScope::new(&mut store);
+
+    let s = StructRef::new(&mut scope, &struct_pre, &[Val::I32(42)])?;
+    let a = ArrayRef::new(&mut scope, &array_pre, &Val::I32(36), 1)?;
+    let any_s: OwnedRooted<AnyRef> = s.to_owned_rooted(&mut scope)?.into();
+    let any_a: OwnedRooted<AnyRef> = a.to_owned_rooted(&mut scope)?.into();
+    let eq_s: OwnedRooted<EqRef> = s.to_owned_rooted(&mut scope)?.into();
+    let eq_a: OwnedRooted<EqRef> = a.to_owned_rooted(&mut scope)?.into();
+
+    // Downcast and explicitly root one of each; these stay usable below. Note
+    // that rooting invalidates all unrooted references, so each is rooted
+    // right after it is downcast.
+    let rooted_s = any_s.unwrap_struct(&scope)?.to_rooted(&mut scope)?;
+    let rooted_a = eq_a.unwrap_array(&scope)?.to_rooted(&mut scope)?;
+    let rooted_e = any_s.unwrap_eqref(&scope)?.to_rooted(&mut scope)?;
+
+    // Downcasting an `OwnedRooted` directly gives unrooted references, which
+    // are usable until the GC heap next changes.
+    let structs = [
+        any_s.as_struct(&scope)?.unwrap(),
+        any_s.unwrap_struct(&scope)?,
+        eq_s.as_struct(&scope)?.unwrap(),
+        eq_s.unwrap_struct(&scope)?,
+    ];
+    let arrays = [
+        any_a.as_array(&scope)?.unwrap(),
+        any_a.unwrap_array(&scope)?,
+        eq_a.as_array(&scope)?.unwrap(),
+        eq_a.unwrap_array(&scope)?,
+    ];
+    let eqs = [
+        any_s.as_eqref(&scope)?.unwrap(),
+        any_s.unwrap_eqref(&scope)?,
+    ];
+    for s in &structs {
+        assert_eq!(s.field(&scope, 0)?.unwrap_i32(), 42);
+    }
+    for a in &arrays {
+        assert_eq!(a.get(&scope, 0)?.unwrap_i32(), 36);
+    }
+    for e in &eqs {
+        assert!(Unrooted::<AnyRef>::from(*e).as_struct(&scope)?.is_some());
+    }
+
+    // Drop the owned roots, collect, and create new owned roots that reuse
+    // their slots.
+    drop((any_s, any_a, eq_s, eq_a));
+    scope.as_context_mut().gc(None)?;
+    let mut fillers = vec![];
+    for i in 0..16 {
+        let i31 = AnyRef::from_i31(&mut scope, I31::wrapping_u32(i));
+        fillers.push(i31.to_owned_rooted(&mut scope)?);
+    }
+
+    // The unrooted downcasts have been invalidated, and cannot be used to
+    // reach whatever now occupies the owned roots' slots.
+    for s in &structs {
+        assert!(!s.is_valid(&scope));
+        assert!(s.field(&scope, 0).is_err());
+        assert!(s.to_rooted(&mut scope).is_err());
+    }
+    for a in &arrays {
+        assert!(!a.is_valid(&scope));
+        assert!(a.get(&scope, 0).is_err());
+        assert!(a.to_rooted(&mut scope).is_err());
+    }
+    for e in &eqs {
+        assert!(!e.is_valid(&scope));
+        assert!(e.to_rooted(&mut scope).is_err());
+    }
+
+    // The explicitly rooted ones still refer to the original objects.
+    assert_eq!(rooted_s.field(&mut scope, 0)?.unwrap_i32(), 42);
+    assert_eq!(rooted_a.get(&mut scope, 0)?.unwrap_i32(), 36);
+    assert!(rooted_e.is_struct(&scope)?);
+    rooted_s.to_owned_rooted(&mut scope)?;
+    rooted_a.to_owned_rooted(&mut scope)?;
+    rooted_e.to_owned_rooted(&mut scope)?;
+
+    drop(fillers);
+    Ok(())
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn unrooted_anyref_as_eqref() -> Result<()> {
+    let mut store = gc_store()?;
+    let struct_ty = StructType::new(store.engine(), [])?;
+    let struct_pre = StructRefPre::new(&mut store, struct_ty);
+
+    let i31 = AnyRef::from_i31(&mut store, I31::wrapping_u32(5)).to_unrooted(&store)?;
+    let e = i31.as_eqref(&store)?.unwrap();
+    assert_eq!(
+        Unrooted::<AnyRef>::from(e).as_i31(&store)?,
+        Some(I31::wrapping_u32(5))
+    );
+
+    let s: Rooted<AnyRef> = StructRef::new(&mut store, &struct_pre, &[])?.into();
+    let s = s.to_unrooted(&store)?;
+    assert!(s.as_eqref(&store)?.is_some());
+
+    let ext: Rooted<AnyRef> = {
+        let e = ExternRef::new(&mut store, 1234)?;
+        AnyRef::convert_extern(&mut store, e)?
+    };
+    let ext = ext.to_unrooted(&store)?;
+    assert!(ext.as_eqref(&store)?.is_none());
+
     Ok(())
 }

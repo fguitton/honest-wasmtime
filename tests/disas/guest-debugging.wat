@@ -20,16 +20,16 @@
 )
 ;; function u0:0(i64 vmctx, i64, i32) -> i32 tail {
 ;;     ss0 = explicit_slot 28, key = 0
-;;     region0 = 112 ""
-;;     region1 = 90 ""
-;;     region2 = 65 ""
+;;     region0 = 123 ""
+;;     region1 = 25 ""
+;;     region2 = 135 ""
 ;;     gv0 = vmctx
 ;;     gv1 = load.i64 notrap aligned readonly can_move region0 gv0+8
-;;     gv2 = load.i64 notrap aligned region1 gv1+24
+;;     gv2 = load.i64 notrap aligned region1 gv1+16
 ;;     sig0 = (i64 vmctx) -> i8 tail
 ;;     sig1 = (i64) preserve_all
-;;     fn0 = colocated u805306368:42 sig0
-;;     fn1 = colocated patchable u1073741824:47 sig1
+;;     fn0 = colocated u805306368:41 sig0
+;;     fn1 = colocated patchable u1073741824:46 sig1
 ;;     stack_limit = gv2, handler = fn0
 ;;
 ;;                                 block0(v0: i64, v1: i64, v2: i32):

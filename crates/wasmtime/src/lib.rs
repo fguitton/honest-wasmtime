@@ -374,6 +374,8 @@
 #![doc(test(attr(deny(warnings))))]
 #![doc(test(attr(allow(dead_code, unused_variables, unused_mut))))]
 #![cfg_attr(docsrs, feature(doc_cfg))]
+#![cfg_attr(all(asan, feature = "stack-switching"), allow(unstable_features))]
+#![cfg_attr(all(asan, feature = "stack-switching"), feature(sanitize))]
 // NB: this list is currently being burned down to remove all features listed
 // here to get warnings in all configurations of Wasmtime.
 #![cfg_attr(
@@ -406,6 +408,23 @@ extern crate alloc;
 // Internal `use` statement which isn't used in this module but enable
 // `use crate::prelude::*;` everywhere else within this crate, for example.
 use wasmtime_environ::prelude;
+
+// Cargo's `unused_dependencies` lint warns about dependencies that rustc never
+// used, but some dependencies are only used under a combination of Cargo
+// features which can't be expressed in `Cargo.toml`. Fake a use of them here to
+// keep the lint quiet:
+//
+// * `encoding_rs` and `wasmtime-component-macro` are only used with both the
+//   `component-model` and `runtime` features.
+// * `wat` is only used with the `cranelift` or `winch` features.
+// * `wasmtime-jit-icache-coherence` is only used with both the `std` and
+//   `runtime` features.
+#[cfg(feature = "std")]
+use wasmtime_jit_icache_coherence as _;
+#[cfg(feature = "wat")]
+use wat as _;
+#[cfg(feature = "component-model")]
+use {encoding_rs as _, wasmtime_component_macro as _};
 
 // FIXME(#12069) should transition to OOM-handling versions of these collections
 // for all internal usage instead of using abort-on-OOM versions. Once that's
@@ -509,11 +528,11 @@ mod sync_nostd;
 #[cfg(not(feature = "std"))]
 use sync_nostd as sync;
 
-pub use wasmtime_environ::OperatorCost;
 pub use wasmtime_environ::ToWasmtimeResult;
 #[doc(inline)]
 pub use wasmtime_environ::error;
 pub use wasmtime_environ::{FuncIndex, StaticModuleIndex};
+pub use wasmtime_environ::{OperatorCost, VariableOperatorCost};
 
 // Only for use in `bindgen!`-generated code.
 #[doc(hidden)]

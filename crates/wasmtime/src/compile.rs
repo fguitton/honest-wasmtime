@@ -26,9 +26,9 @@ use crate::Engine;
 use crate::hash_map::HashMap;
 use crate::hash_set::HashSet;
 use crate::prelude::*;
-use std::{any::Any, borrow::Cow, collections::BTreeMap, mem, ops::Range};
+use std::{any::Any, borrow::Cow, mem, ops::Range};
 use wasmtime_environ::{
-    Abi, CompiledFunctionBody, CompiledFunctionsTable, CompiledFunctionsTableBuilder,
+    Abi, CallSite, CompiledFunctionBody, CompiledFunctionsTable, CompiledFunctionsTableBuilder,
     CompiledModuleInfo, Compiler, DefinedFuncIndex, FilePos, FinishedObject, FuncKey,
     FunctionBodyData, Inlining, InliningCompiler, ModuleEnvironment, ModuleTranslation,
     ModuleTypes, ModuleTypesBuilder, ObjectKind, PrimaryMap, StaticModuleIndex, Tunables,
@@ -128,6 +128,8 @@ pub(crate) fn build_module_artifacts<T: FinishedObject>(
     let types = types.finish();
     object.serialize_info(&(&info, &index, &types));
     let result = T::finish_object(object, obj_state)?;
+
+    compiler.release_caches();
 
     Ok((result, Some((info, index, types))))
 }
@@ -231,10 +233,12 @@ pub(crate) fn build_component_artifacts<T: FinishedObject>(
         table: compilation_artifacts.table,
         ty,
         types,
-        static_modules: compilation_artifacts.modules,
-        checksum: WasmChecksum::from_binary(binary, tunables.recording),
+        static_modules: compilation_artifacts.modules.into(),
+        checksum: WasmChecksum::from_binary(binary, tunables.rr.is_some()),
     };
     object.serialize_info(&artifacts);
+
+    compiler.release_caches();
 
     let result = T::finish_object(object, obj_state)?;
     Ok((result, Some(artifacts)))
@@ -284,6 +288,7 @@ struct InlineHeuristicParams<'a> {
     callee_size: u32,
     callee_key: FuncKey,
     callee_needs_gc_heap: bool,
+    call_site_is_cold: bool,
 }
 
 /// The collection of things we need to compile for a Wasm module or component.
@@ -309,7 +314,7 @@ impl<'a> CompileInputs<'a> {
         let mut ret = CompileInputs { inputs: vec![] };
 
         let module_index = StaticModuleIndex::from_u32(0);
-        ret.collect_inputs_in_translations(types, [(module_index, translation, functions)]);
+        ret.collect_inputs_in_translations(types, None, [(module_index, translation, functions)]);
 
         ret
     }
@@ -333,7 +338,11 @@ impl<'a> CompileInputs<'a> {
 
         let mut ret = CompileInputs { inputs: vec![] };
 
-        ret.collect_inputs_in_translations(types.module_types_builder(), module_translations);
+        ret.collect_inputs_in_translations(
+            types.module_types_builder(),
+            Some(wasmtime_environ::EnclosingComponent(&component.component)),
+            module_translations,
+        );
         let tunables = engine.tunables();
 
         for i in component
@@ -467,6 +476,7 @@ impl<'a> CompileInputs<'a> {
     fn collect_inputs_in_translations(
         &mut self,
         types: &'a ModuleTypesBuilder,
+        component: Option<wasmtime_environ::EnclosingComponent<'a>>,
         translations: impl IntoIterator<
             Item = (
                 StaticModuleIndex,
@@ -503,7 +513,14 @@ impl<'a> CompileInputs<'a> {
                     let offset = data.original_position();
                     let start_srcloc = FilePos::new(u32::try_from(offset).unwrap());
                     let function = compiler
-                        .compile_function(translation, key, func_body_data, types, &symbol)
+                        .compile_function(
+                            translation,
+                            key,
+                            func_body_data,
+                            types,
+                            component,
+                            &symbol,
+                        )
                         .with_context(|| format!("failed to compile: {symbol}"))?;
 
                     Ok(CompileOutput {
@@ -655,11 +672,10 @@ the use case.
         // compiled.
         compile_required_builtins(engine, types, &mut raw_outputs)?;
 
-        // Bucket the outputs by kind.
-        let mut outputs: BTreeMap<FuncKey, CompileOutput> = BTreeMap::new();
-        for output in raw_outputs {
-            outputs.insert(output.key, output);
-        }
+        // Sort the outputs by their `FuncKey` which enables deterministically
+        // linking this output by function kind.
+        let mut outputs = raw_outputs;
+        outputs.sort_unstable_by_key(|output| output.key);
 
         Ok(UnlinkedCompileOutputs { outputs })
     }
@@ -758,42 +774,46 @@ the use case.
 
                     let mut caller_size = inlining_compiler.size(caller);
 
-                    inlining_compiler.inline(caller, &mut |callee_key: FuncKey| {
-                        log::trace!("  --> considering call to {callee_key:?}");
-                        let callee_output_index: OutputIndex = key_to_output[&callee_key];
+                    inlining_compiler.inline(
+                        caller,
+                        &mut |callee_key: FuncKey, call_site: CallSite| {
+                            log::trace!("  --> considering call to {callee_key:?}");
+                            let callee_output_index: OutputIndex = key_to_output[&callee_key];
 
-                        // NB: If the callee is not inside `outputs`, then it is
-                        // in the same `Strata` layer as the caller (and
-                        // therefore is in the same strongly-connected component
-                        // as the caller, and they mutually recursive). In this
-                        // case, we do not do any inlining; communicate this
-                        // command via `?`-propagation.
-                        let callee_output = outputs[callee_output_index].as_ref()?;
+                            // NB: If the callee is not inside `outputs`, then it is
+                            // in the same `Strata` layer as the caller (and
+                            // therefore is in the same strongly-connected component
+                            // as the caller, and they mutually recursive). In this
+                            // case, we do not do any inlining; communicate this
+                            // command via `?`-propagation.
+                            let callee_output = outputs[callee_output_index].as_ref()?;
 
-                        debug_assert_eq!(callee_output.key, callee_key);
+                            debug_assert_eq!(callee_output.key, callee_key);
 
-                        let callee = &callee_output.function;
-                        let callee_size = inlining_compiler.size(callee);
+                            let callee = &callee_output.function;
+                            let callee_size = inlining_compiler.size(callee);
 
-                        let callee_needs_gc_heap = callee_output
-                            .translation
-                            .is_some_and(|t| t.module.needs_gc_heap);
+                            let callee_needs_gc_heap = callee_output
+                                .translation
+                                .is_some_and(|t| t.module.needs_gc_heap);
 
-                        if Self::should_inline(InlineHeuristicParams {
-                            tunables: engine.tunables(),
-                            caller_size,
-                            caller_key,
-                            caller_needs_gc_heap,
-                            callee_size,
-                            callee_key,
-                            callee_needs_gc_heap,
-                        }) {
-                            caller_size = caller_size.saturating_add(callee_size);
-                            Some(callee)
-                        } else {
-                            None
-                        }
-                    })
+                            if Self::should_inline(InlineHeuristicParams {
+                                tunables: engine.tunables(),
+                                caller_size,
+                                caller_key,
+                                caller_needs_gc_heap,
+                                callee_size,
+                                callee_key,
+                                callee_needs_gc_heap,
+                                call_site_is_cold: call_site.is_cold,
+                            }) {
+                                caller_size = caller_size.saturating_add(callee_size);
+                                Some(callee)
+                            } else {
+                                None
+                            }
+                        },
+                    )
                 },
             )?;
 
@@ -846,6 +866,7 @@ the use case.
             callee_size,
             callee_key,
             callee_needs_gc_heap,
+            call_site_is_cold,
         }: InlineHeuristicParams,
     ) -> bool {
         log::trace!(
@@ -855,7 +876,8 @@ the use case.
              \t\tneeds_gc_heap = {caller_needs_gc_heap}\n\
              \tcallee = {callee_key:?}\n\
              \t\tsize = {callee_size}\n\
-             \t\tneeds_gc_heap = {callee_needs_gc_heap}"
+             \t\tneeds_gc_heap = {callee_needs_gc_heap}\n\
+             \tcall_site_is_cold = {call_site_is_cold}"
         );
 
         debug_assert!(
@@ -863,6 +885,13 @@ the use case.
             "shouldn't even call this method if we aren't configured for inlining"
         );
         debug_assert_ne!(caller_key, callee_key, "we never inline recursion");
+
+        // Don't inline into cold call sites: doing so bloats code that is
+        // rarely executed and provides little benefit.
+        if call_site_is_cold {
+            log::trace!("  --> not inlining: call site is cold");
+            return false;
+        }
 
         // Put a limit on how large we can make a function via inlining to cap
         // code bloat.
@@ -1045,8 +1074,8 @@ fn compile_required_builtins<'a>(
 
 #[derive(Default)]
 struct UnlinkedCompileOutputs<'a> {
-    // A map from kind to `CompileOutput`.
-    outputs: BTreeMap<FuncKey, CompileOutput<'a>>,
+    // The compile outputs, sorted by `FuncKey`.
+    outputs: Vec<CompileOutput<'a>>,
 }
 
 impl UnlinkedCompileOutputs<'_> {
@@ -1065,14 +1094,16 @@ impl UnlinkedCompileOutputs<'_> {
         // trampolines, are not interspersed between hot Wasm functions, and (b)
         // Wasm functions that are likely to call each other (i.e. are in the
         // same module together) are grouped together.
-        let mut compiled_funcs = vec![];
+        let num_funcs = self.outputs.len();
+        let mut compiled_funcs = Vec::with_capacity(num_funcs);
 
-        let mut indices = FunctionIndices::default();
+        let mut indices = FunctionIndices {
+            start_srclocs: HashMap::with_capacity(num_funcs),
+            indices: HashMap::with_capacity(num_funcs),
+        };
         let mut needs_gc_heap = false;
 
-        // NB: Iteration over this `BTreeMap` ensures that we uphold
-        // `compiled_func`'s sorted property.
-        for output in self.outputs.into_values() {
+        for output in self.outputs {
             needs_gc_heap |= output.function.needs_gc_heap;
 
             let index = compiled_funcs.len();
@@ -1114,7 +1145,7 @@ struct FunctionIndices {
     start_srclocs: HashMap<FuncKey, FilePos>,
 
     // The index of each compiled function in `compiled_funcs`.
-    indices: BTreeMap<FuncKey, usize>,
+    indices: HashMap<FuncKey, usize>,
 }
 
 impl FunctionIndices {
@@ -1162,14 +1193,13 @@ impl FunctionIndices {
         }
 
         let mut table_builder = CompiledFunctionsTableBuilder::new();
-        for (key, compiled_func_index) in &self.indices {
-            let (_, func_loc) = symbol_ids_and_locs[*compiled_func_index];
+        for ((_, key, _), (_, func_loc)) in compiled_funcs.iter().zip(&symbol_ids_and_locs) {
             let src_loc = self
                 .start_srclocs
                 .get(key)
                 .copied()
                 .unwrap_or_else(FilePos::none);
-            table_builder.push_func(*key, func_loc, src_loc);
+            table_builder.push_func(*key, *func_loc, src_loc);
         }
 
         let mut obj = wasmtime_environ::ObjectBuilder::new(obj, tunables);

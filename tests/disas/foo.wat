@@ -15,26 +15,26 @@
   )
 )
 ;; function u0:0(i64 vmctx, i64, i32, i32) -> i32, i32 tail {
-;;     region0 = 112 ""
-;;     region1 = 90 ""
+;;     region0 = 123 ""
+;;     region1 = 25 ""
 ;;     region2 = 215 ""
-;;     region3 = 193 ""
-;;     region4 = 234 ""
-;;     region5 = 73 ""
-;;     region6 = 123 ""
-;;     region7 = 34 ""
-;;     region8 = 221 ""
-;;     region9 = 219 ""
-;;     region10 = 52 ""
-;;     region11 = 249 ""
-;;     region12 = 12 ""
-;;     region13 = 70 ""
+;;     region3 = 105 ""
+;;     region4 = 171 ""
+;;     region5 = 13 ""
+;;     region6 = 93 ""
+;;     region7 = 211 ""
+;;     region8 = 99 ""
+;;     region9 = 130 ""
+;;     region10 = 22 ""
+;;     region11 = 160 ""
+;;     region12 = 120 ""
+;;     region13 = 100 ""
 ;;     gv0 = vmctx
 ;;     gv1 = load.i64 notrap aligned readonly can_move region0 gv0+8
-;;     gv2 = load.i64 notrap aligned region1 gv1+24
+;;     gv2 = load.i64 notrap aligned region1 gv1+16
 ;;     sig0 = (i64 vmctx, i64, i32) -> i32 tail
 ;;     sig1 = (i64 vmctx, i32, i64) -> i64 tail
-;;     fn0 = colocated u805306368:7 sig1
+;;     fn0 = colocated u805306368:6 sig1
 ;;     stack_limit = gv2
 ;;
 ;;                                 block0(v0: i64, v1: i64, v2: i32, v3: i32):
@@ -78,18 +78,18 @@
 ;; @004d                               v43 = ireduce.i32 v42
 ;; @004d                               v44 = icmp uge v40, v43
 ;; @004d                               v45 = uextend.i64 v40
-;;                                     v68 = iconst.i64 3
-;;                                     v69 = ishl v45, v68  ; v68 = 3
+;; @0043                               v68 = iconst.i64 3
+;; @004d                               v69 = ishl v45, v68  ; v68 = 3
 ;; @004d                               v50 = iadd v47, v69
-;;                                     v70 = iconst.i64 0
-;;                                     v71 = select_spectre_guard v44, v70, v50  ; v70 = 0
+;; @0043                               v70 = iconst.i64 0
+;; @004d                               v71 = select_spectre_guard v44, v70, v50  ; v70 = 0
 ;; @004d                               v53 = load.i64 user6 aligned region8 v71
-;;                                     v72 = iconst.i64 -2
-;;                                     v73 = band v53, v72  ; v72 = -2
+;; @0043                               v72 = iconst.i64 -2
+;; @004d                               v73 = band v53, v72  ; v72 = -2
 ;; @004d                               brif v53, block5(v73), block4
 ;;
 ;;                                 block4 cold:
-;;                                     v74 = iconst.i32 0
+;; @0043                               v74 = iconst.i32 0
 ;; @004d                               v59 = call fn0(v0, v74, v45)  ; v74 = 0
 ;; @004d                               jump block5(v59)
 ;;

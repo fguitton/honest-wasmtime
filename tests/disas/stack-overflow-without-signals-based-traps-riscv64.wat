@@ -25,7 +25,7 @@
 ;;
 ;; wasm[0]::function[1]:
 ;;       ld      t6, 8(a0)
-;;       ld      t6, 0x18(t6)
+;;       ld      t6, 0x10(t6)
 ;;       addi    t6, t6, 0x30
 ;;       bgeu    sp, t6, 0xc
 ;;       auipc   t6, 0

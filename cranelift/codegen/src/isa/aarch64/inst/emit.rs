@@ -2,7 +2,7 @@
 
 use cranelift_control::ControlPlane;
 
-use crate::ir::{self, types::*};
+use crate::ir::types::*;
 use crate::isa::aarch64;
 use crate::isa::aarch64::inst::*;
 use crate::trace;
@@ -12,7 +12,7 @@ use crate::trace;
 /// emitting some helper instructions that come immediately before the use
 /// of this amode.
 pub fn mem_finalize(
-    sink: Option<&mut MachBuffer<Inst>>,
+    sink: Option<&mut MachBuffers<Inst>>,
     mem: &AMode,
     access_ty: Type,
     state: &EmitState,
@@ -65,7 +65,11 @@ pub fn mem_finalize(
                 };
                 (smallvec![], mem)
             } else {
-                let tmp = writable_spilltmp_reg();
+                let tmp = if basereg == spilltmp_reg() {
+                    writable_tmp2_reg()
+                } else {
+                    writable_spilltmp_reg()
+                };
                 (
                     Inst::load_constant(tmp, off as u64),
                     AMode::RegExtended {
@@ -417,6 +421,15 @@ fn enc_ccmp_imm(size: OperandSize, rn: Reg, imm: UImm5, nzcv: NZCV, cond: Cond) 
         | nzcv.bits()
 }
 
+impl BfmOp {
+    fn opc(self) -> u8 {
+        match self {
+            BfmOp::UBfm => 0b10,
+            BfmOp::SBfm => 0b00,
+        }
+    }
+}
+
 fn enc_bfm(opc: u8, size: OperandSize, rd: Writable<Reg>, rn: Reg, immr: u8, imms: u8) -> u32 {
     match size {
         OperandSize::Size64 => {
@@ -621,6 +634,32 @@ fn enc_ldaxr(ty: Type, rt: Writable<Reg>, rn: Reg) -> u32 {
         | machreg_to_gpr(rt.to_reg())
 }
 
+fn enc_ldaxp(ty: Type, rt: Writable<Reg>, rt2: Writable<Reg>, rn: Reg) -> u32 {
+    let sz = match ty {
+        I64 => 0b1,
+        I32 => 0b0,
+        _ => unreachable!(),
+    };
+    0b10_0010000_1_1_11111_1_00000_00000_00000
+        | (sz << 30)
+        | (machreg_to_gpr(rt2.to_reg()) << 10)
+        | (machreg_to_gpr(rn) << 5)
+        | machreg_to_gpr(rt.to_reg())
+}
+
+fn enc_ldxp(ty: Type, rt: Writable<Reg>, rt2: Writable<Reg>, rn: Reg) -> u32 {
+    let sz = match ty {
+        I64 => 0b1,
+        I32 => 0b0,
+        _ => unreachable!(),
+    };
+    0b10_0010000_1_1_11111_0_00000_00000_00000
+        | (sz << 30)
+        | (machreg_to_gpr(rt2.to_reg()) << 10)
+        | (machreg_to_gpr(rn) << 5)
+        | machreg_to_gpr(rt.to_reg())
+}
+
 fn enc_stlxr(ty: Type, rs: Writable<Reg>, rt: Reg, rn: Reg) -> u32 {
     let sz = match ty {
         I64 => 0b11,
@@ -636,11 +675,49 @@ fn enc_stlxr(ty: Type, rs: Writable<Reg>, rt: Reg, rn: Reg) -> u32 {
         | machreg_to_gpr(rt)
 }
 
+fn enc_stlxp(ty: Type, rs: Writable<Reg>, rt: Reg, rt2: Reg, rn: Reg) -> u32 {
+    let sz = match ty {
+        I64 => 0b1,
+        I32 => 0b0,
+        _ => unreachable!(),
+    };
+    0b10_0010000_0_1_00000_1_00000_00000_00000
+        | (sz << 30)
+        | (machreg_to_gpr(rs.to_reg()) << 16)
+        | (machreg_to_gpr(rt2) << 10)
+        | (machreg_to_gpr(rn) << 5)
+        | machreg_to_gpr(rt)
+}
+
+fn enc_stxp(ty: Type, rs: Writable<Reg>, rt: Reg, rt2: Reg, rn: Reg) -> u32 {
+    let sz = match ty {
+        I64 => 0b1,
+        I32 => 0b0,
+        _ => unreachable!(),
+    };
+    0b10_0010000_0_1_00000_0_00000_00000_00000
+        | (sz << 30)
+        | (machreg_to_gpr(rs.to_reg()) << 16)
+        | (machreg_to_gpr(rt2) << 10)
+        | (machreg_to_gpr(rn) << 5)
+        | machreg_to_gpr(rt)
+}
+
 fn enc_cas(size: u32, rs: Writable<Reg>, rt: Reg, rn: Reg) -> u32 {
     debug_assert_eq!(size & 0b11, size);
 
     0b00_0010001_1_1_00000_1_11111_00000_00000
         | size << 30
+        | machreg_to_gpr(rs.to_reg()) << 16
+        | machreg_to_gpr(rn) << 5
+        | machreg_to_gpr(rt)
+}
+
+fn enc_casp(rs: Writable<Reg>, rt: Reg, rn: Reg) -> u32 {
+    debug_assert_eq!(machreg_to_gpr(rs.to_reg()) & 1, 0);
+    debug_assert_eq!(machreg_to_gpr(rt) & 1, 0);
+
+    0b0_1_0010000_1_1_00000_1_11111_00000_00000
         | machreg_to_gpr(rs.to_reg()) << 16
         | machreg_to_gpr(rn) << 5
         | machreg_to_gpr(rt)
@@ -664,28 +741,30 @@ fn enc_asimd_mod_imm(rd: Writable<Reg>, q_op: u32, cmode: u32, imm: u8) -> u32 {
 /// State carried between emissions of a sequence of instructions.
 #[derive(Default, Clone, Debug)]
 pub struct EmitState {
-    /// The user stack map for the upcoming instruction, as provided to
-    /// `pre_safepoint()`.
-    user_stack_map: Option<ir::UserStackMap>,
+    /// Tracks user stack maps for safepoint instructions.
+    stack_maps: StackMapEmitter<Inst>,
 
     /// Only used during fuzz-testing. Otherwise, it is a zero-sized struct and
     /// optimized away at compiletime. See [cranelift_control].
     ctrl_plane: ControlPlane,
 
     frame_layout: FrameLayout,
+
+    post_call_debug_tag_offset: Option<CodeOffset>,
 }
 
 impl MachInstEmitState<Inst> for EmitState {
     fn new(abi: &Callee<AArch64MachineDeps>, ctrl_plane: ControlPlane) -> Self {
         EmitState {
-            user_stack_map: None,
+            stack_maps: StackMapEmitter::default(),
             ctrl_plane,
             frame_layout: abi.frame_layout().clone(),
+            post_call_debug_tag_offset: None,
         }
     }
 
-    fn pre_safepoint(&mut self, user_stack_map: Option<ir::UserStackMap>) {
-        self.user_stack_map = user_stack_map;
+    fn stack_map_emitter(&mut self) -> &mut StackMapEmitter<Inst> {
+        &mut self.stack_maps
     }
 
     fn ctrl_plane_mut(&mut self) -> &mut ControlPlane {
@@ -699,15 +778,9 @@ impl MachInstEmitState<Inst> for EmitState {
     fn frame_layout(&self) -> &FrameLayout {
         &self.frame_layout
     }
-}
 
-impl EmitState {
-    fn take_stack_map(&mut self) -> Option<ir::UserStackMap> {
-        self.user_stack_map.take()
-    }
-
-    fn clear_post_insn(&mut self) {
-        self.user_stack_map = None;
+    fn post_call_debug_tag_offset_mut(&mut self) -> &mut Option<CodeOffset> {
+        &mut self.post_call_debug_tag_offset
     }
 }
 
@@ -728,7 +801,7 @@ impl MachInstEmit for Inst {
     type State = EmitState;
     type Info = EmitInfo;
 
-    fn emit(&self, sink: &mut MachBuffer<Inst>, emit_info: &Self::Info, state: &mut EmitState) {
+    fn emit(&self, sink: &mut MachBuffers<Inst>, emit_info: &Self::Info, state: &mut EmitState) {
         // N.B.: we *must* not exceed the "worst-case size" used to compute
         // where to insert islands, except when islands are explicitly triggered
         // (with an `EmitIsland`). We check this in debug builds. This is `mut`
@@ -1042,6 +1115,17 @@ impl MachInstEmit for Inst {
                             rd,
                         ));
                     }
+                    &AMode::ConstPageOff { rn, addr } => {
+                        // The relocation fills in the constant's offset within its page.
+                        let kind = match access_ty.bytes() {
+                            8 => Reloc::Aarch64Ldst64AbsLo12Nc,
+                            16 => Reloc::Aarch64Ldst128AbsLo12Nc,
+                            n => panic!("no relocation for a constant load of {n} bytes"),
+                        };
+                        sink.use_constant(sink.cur_offset(), addr, kind, 0);
+                        let zero = UImm12Scaled::maybe_from_i64(0, access_ty).unwrap();
+                        sink.put4(enc_ldst_uimm12(op, zero, rn, rd));
+                    }
                     &AMode::Label { ref label } => {
                         let offset = match label {
                             // cast i32 to u32 (two's-complement)
@@ -1051,11 +1135,8 @@ impl MachInstEmit for Inst {
                             // encode an address of 0 in its place which will
                             // get filled in by relocation resolution later on.
                             MemLabel::Mach(label) => {
-                                sink.use_label_at_offset(
-                                    sink.cur_offset(),
-                                    *label,
-                                    LabelUse::Ldr19,
-                                );
+                                let use_offset = sink.cur_offset();
+                                sink.use_label_at_offset(use_offset, *label, LabelUse::Ldr19);
                                 0
                             }
                         } / 4;
@@ -1192,6 +1273,7 @@ impl MachInstEmit for Inst {
                     | &AMode::IncomingArg { .. }
                     | &AMode::SlotOffset { .. }
                     | &AMode::Const { .. }
+                    | &AMode::ConstPageOff { .. }
                     | &AMode::RegOffset { .. } => {
                         panic!("Should not see {mem:?} here!")
                     }
@@ -1502,24 +1584,23 @@ impl MachInstEmit for Inst {
                 let size = OperandSize::from_ty(ty);
                 let sign_ext = match op {
                     AtomicRMWLoopOp::Smin | AtomicRMWLoopOp::Smax => match ty {
-                        I16 => Some((ExtendOp::SXTH, 16)),
-                        I8 => Some((ExtendOp::SXTB, 8)),
+                        I16 => Some(ExtendOp::SXTH),
+                        I8 => Some(ExtendOp::SXTB),
                         _ => None,
                     },
                     _ => None,
                 };
-
+                let zero_ext = match op {
+                    AtomicRMWLoopOp::Umin | AtomicRMWLoopOp::Umax => match ty {
+                        I16 => Some(ExtendOp::UXTH),
+                        I8 => Some(ExtendOp::UXTB),
+                        _ => None,
+                    },
+                    _ => None,
+                };
                 // sxt{b|h} the loaded result if necessary.
-                if sign_ext.is_some() {
-                    let (_, from_bits) = sign_ext.unwrap();
-                    Inst::Extend {
-                        rd: x27wr,
-                        rn: x27,
-                        signed: true,
-                        from_bits,
-                        to_bits: size.bits(),
-                    }
-                    .emit(sink, emit_info, state);
+                if let Some(op) = sign_ext {
+                    Inst::gen_extend(x27wr, x27, op, size).emit(sink, emit_info, state);
                 }
 
                 match op {
@@ -1561,8 +1642,7 @@ impl MachInstEmit for Inst {
                             _ => unreachable!(),
                         };
 
-                        if sign_ext.is_some() {
-                            let (extendop, _) = sign_ext.unwrap();
+                        if let Some(extendop) = sign_ext.or(zero_ext) {
                             Inst::AluRRRExtend {
                                 alu_op: ALUOp::SubS,
                                 size,
@@ -1637,6 +1717,188 @@ impl MachInstEmit for Inst {
                 ));
                 sink.use_label_at_offset(br_offset, again_label, LabelUse::Branch19);
             }
+            &Inst::AtomicRMW128Loop { op, flags, .. } => {
+                /* Emit this:
+                     again:
+                      ldaxp       x27, x23, [x25]
+                      op          x28, x21, x27, x23, x26, x22 // op is adds,subc,and,orr,eor
+                      stlxp       w24, x28, [x25]
+                      cbnz        x24, again
+
+                   Operand conventions:
+                      IN:  x25 (addr), x26 (low bytes of op), x22 (high bytes of op)
+                      OUT: x27 (low bytes of old value), x23 (high bytes of old value), x24 (trashed), x28 (trashed), x21 (trashed)
+
+                   It is unfortunate that, per the ARM documentation, x28 cannot be used for
+                   both the store-data and success-flag operands of stlxr.  This causes the
+                   instruction's behaviour to be "CONSTRAINED UNPREDICTABLE", so we use x24
+                   instead for the success-flag.
+                */
+                // TODO: We should not hardcode registers here, a better idea would be to
+                // pass some scratch registers in the AtomicRMWLoop pseudo-instruction, and use those
+                let xzr = zero_reg();
+                let x21 = xreg(21);
+                let x22 = xreg(22);
+                let x23 = xreg(23);
+                let x24 = xreg(24);
+                let x25 = xreg(25);
+                let x26 = xreg(26);
+                let x27 = xreg(27);
+                let x28 = xreg(28);
+                let x21wr = writable_xreg(21);
+                let x23wr = writable_xreg(23);
+                let x24wr = writable_xreg(24);
+                let x27wr = writable_xreg(27);
+                let x28wr = writable_xreg(28);
+                let again_label = sink.get_label();
+
+                // again:
+                sink.bind_label(again_label, &mut state.ctrl_plane);
+
+                if let Some(trap_code) = flags.trap_code() {
+                    sink.add_trap(trap_code);
+                }
+
+                sink.put4(enc_ldaxp(I64, x27wr, x23wr, x25)); // ldaxp x27, x23, [x25]
+
+                match op {
+                    AtomicRMWLoopOp::Xchg => {} // do nothing
+                    AtomicRMWLoopOp::Smax
+                    | AtomicRMWLoopOp::Umax
+                    | AtomicRMWLoopOp::Smin
+                    | AtomicRMWLoopOp::Umin => {
+                        // cmp x27, x26
+                        // sbcs xzr, x23, x22
+                        // csel.op x21, x22, x23
+                        // csel.op x28, x26, x27
+
+                        let cond = match op {
+                            AtomicRMWLoopOp::Smax => Cond::Lt,
+                            AtomicRMWLoopOp::Umax => Cond::Lo,
+                            AtomicRMWLoopOp::Smin => Cond::Ge,
+                            AtomicRMWLoopOp::Umin => Cond::Hs,
+                            _ => unreachable!(),
+                        };
+
+                        Inst::AluRRR {
+                            alu_op: ALUOp::SubS,
+                            size: OperandSize::Size64,
+                            rd: writable_zero_reg(),
+                            rn: x27,
+                            rm: x26,
+                        }
+                        .emit(sink, emit_info, state);
+
+                        Inst::AluRRR {
+                            alu_op: ALUOp::SbcS,
+                            size: OperandSize::Size64,
+                            rd: writable_zero_reg(),
+                            rn: x23,
+                            rm: x22,
+                        }
+                        .emit(sink, emit_info, state);
+
+                        Inst::CSel {
+                            cond,
+                            rd: x21wr,
+                            rn: x22,
+                            rm: x23,
+                        }
+                        .emit(sink, emit_info, state);
+
+                        Inst::CSel {
+                            cond,
+                            rd: x28wr,
+                            rn: x26,
+                            rm: x27,
+                        }
+                        .emit(sink, emit_info, state);
+                    }
+                    _ => {
+                        let (op_lo, op_hi) = match op {
+                            // adds x28, x27, x26
+                            // adc x21, x23, x22
+                            AtomicRMWLoopOp::Add => (ALUOp::AddS, ALUOp::Adc),
+                            // subs x28, x27, x26
+                            // sbc x21, x23, x22
+                            AtomicRMWLoopOp::Sub => (ALUOp::SubS, ALUOp::Sbc),
+                            // and x28, x27, x26
+                            // and x21, x23, x22
+                            AtomicRMWLoopOp::And | AtomicRMWLoopOp::Nand => {
+                                (ALUOp::And, ALUOp::And)
+                            }
+                            // orr x28, x27, x26
+                            // orr x21, x23, x22
+                            AtomicRMWLoopOp::Orr => (ALUOp::Orr, ALUOp::Orr),
+                            // eor x28, x27, x26
+                            // eor x21, x23, x22
+                            AtomicRMWLoopOp::Eor => (ALUOp::Eor, ALUOp::Eor),
+                            _ => unreachable!(),
+                        };
+
+                        Inst::AluRRR {
+                            alu_op: op_lo,
+                            size: OperandSize::Size64,
+                            rd: x28wr,
+                            rn: x27,
+                            rm: x26,
+                        }
+                        .emit(sink, emit_info, state);
+
+                        Inst::AluRRR {
+                            alu_op: op_hi,
+                            size: OperandSize::Size64,
+                            rd: x21wr,
+                            rn: x23,
+                            rm: x22,
+                        }
+                        .emit(sink, emit_info, state);
+
+                        if op == AtomicRMWLoopOp::Nand {
+                            // mvn x28, x28
+                            // mvn x21, x21
+
+                            Inst::AluRRR {
+                                alu_op: ALUOp::OrrNot,
+                                size: OperandSize::Size64,
+                                rd: x28wr,
+                                rn: xzr,
+                                rm: x28,
+                            }
+                            .emit(sink, emit_info, state);
+
+                            Inst::AluRRR {
+                                alu_op: ALUOp::OrrNot,
+                                size: OperandSize::Size64,
+                                rd: x21wr,
+                                rn: xzr,
+                                rm: x21,
+                            }
+                            .emit(sink, emit_info, state);
+                        }
+                    }
+                }
+
+                if let Some(trap_code) = flags.trap_code() {
+                    sink.add_trap(trap_code);
+                }
+
+                if op == AtomicRMWLoopOp::Xchg {
+                    sink.put4(enc_stlxp(I64, x24wr, x26, x22, x25)); // stlxp w24, x26, x22, [x25]
+                } else {
+                    sink.put4(enc_stlxp(I64, x24wr, x28, x21, x25)); // stlxp w24, x28, x21, [x25]
+                }
+
+                // cbnz w24, again
+                // Note, we're actually testing x24, and relying on the default zero-high-half
+                // rule in the assignment that `stlxp` does.
+                let br_offset = sink.cur_offset();
+                sink.put4(enc_conditional_br(
+                    BranchTarget::Label(again_label),
+                    CondBrKind::NotZero(x24, OperandSize::Size64),
+                ));
+                sink.use_label_at_offset(br_offset, again_label, LabelUse::Branch19);
+            }
             &Inst::AtomicCAS {
                 rd,
                 rs,
@@ -1660,11 +1922,35 @@ impl MachInstEmit for Inst {
 
                 sink.put4(enc_cas(size, rd, rt, rn));
             }
+            Inst::AtomicCAS128 { args } => {
+                let &AtomicCAS128Args {
+                    rd_lo,
+                    rd_hi,
+                    rs_lo,
+                    rs_hi,
+                    rt_lo,
+                    rt_hi,
+                    rn,
+                    flags,
+                } = &**args;
+                debug_assert_eq!(rd_lo.to_reg(), rs_lo);
+                debug_assert_eq!(rd_hi.to_reg(), rs_hi);
+
+                // These should be pinned to pairs that `casp` requires.
+                debug_assert_eq!(rs_hi, xreg(machreg_to_gpr(rs_lo) as u8 + 1));
+                debug_assert_eq!(rt_hi, xreg(machreg_to_gpr(rt_lo) as u8 + 1));
+
+                if let Some(trap_code) = flags.trap_code() {
+                    sink.add_trap(trap_code);
+                }
+
+                sink.put4(enc_casp(rd_lo, rt_lo, rn));
+            }
             &Inst::AtomicCASLoop { ty, flags, .. } => {
                 /* Emit this:
                     again:
                      ldaxr{,b,h} x/w27, [x25]
-                     cmp         x27, x/w26 uxt{b,h}
+                     cmp         x/w27, x/w26 uxt{b,h}
                      b.ne        out
                      stlxr{,b,h} w24, x/w28, [x25]
                      cbnz        x24, again
@@ -1695,14 +1981,20 @@ impl MachInstEmit for Inst {
                 // ldaxr x27, [x25]
                 sink.put4(enc_ldaxr(ty, x27wr, x25));
 
-                // The top 32-bits are zero-extended by the ldaxr so we don't
-                // have to use UXTW, just the x-form of the register.
-                let (bit21, extend_op) = match ty {
-                    I8 => (0b1, 0b000000),
-                    I16 => (0b1, 0b001000),
-                    _ => (0b0, 0b000000),
+                // The top 32-bits are zero-extended by the ldaxr so for I64
+                // we don't have to use UXTW, just the x-form of the
+                // register. I8/I16 use UXTB/UXTH to only compare their
+                // respective widths, and I32 uses the w-form of the
+                // register (`sf` cleared) to only compare the low 32 bits,
+                // since the expected value may have garbage in its upper
+                // 32 bits (e.g. left behind by an `ireduce`).
+                let (sf, bit21, extend_op) = match ty {
+                    I8 => (0b1, 0b1, 0b000000),
+                    I16 => (0b1, 0b1, 0b001000),
+                    I32 => (0b0, 0b0, 0b000000),
+                    _ => (0b1, 0b0, 0b000000),
                 };
-                let bits_31_21 = 0b111_01011_000 | bit21;
+                let bits_31_21 = (sf << 10) | 0b011_01011_000 | bit21;
                 // cmp x27, x26 (== subs xzr, x27, x26)
                 sink.put4(enc_arith_rrr(bits_31_21, extend_op, xzrwr, x27, x26));
 
@@ -1733,6 +2025,132 @@ impl MachInstEmit for Inst {
                 // out:
                 sink.bind_label(out_label, &mut state.ctrl_plane);
             }
+            &Inst::AtomicCAS128Loop { flags, .. } => {
+                /* Emit this:
+                    again:
+                     ldaxp       x27, x21, [x25]
+                     cmp         x27, x26
+                     b.ne        keep
+                     cmp         x21, x23
+                     b.ne        keep
+                     stlxp       w24, x28, x22, [x25]
+                     cbnz        w24, again
+                     b           out
+                    keep:
+                     stlxp       w24, x27, x21, [x25]
+                     cbnz        w24, again
+                    out:
+
+                  Operand conventions:
+                     IN:  x25 (addr), x26 (low bytes of expected value), x23 (high bytes of expected value), x28 (low bytes of replacement value), x22 (high bytes of replacement value)
+                     OUT: x27 (low bytes of old value), x21 (high bytes of old value), x24 (trashed)
+                */
+                let x21 = xreg(21);
+                let x22 = xreg(22);
+                let x23 = xreg(23);
+                let x24 = xreg(24);
+                let x25 = xreg(25);
+                let x26 = xreg(26);
+                let x27 = xreg(27);
+                let x28 = xreg(28);
+                let xzrwr = writable_zero_reg();
+                let x21wr = writable_xreg(21);
+                let x24wr = writable_xreg(24);
+                let x27wr = writable_xreg(27);
+                let again_label = sink.get_label();
+                let keep_label = sink.get_label();
+                let out_label = sink.get_label();
+
+                // again:
+                sink.bind_label(again_label, &mut state.ctrl_plane);
+
+                if let Some(trap_code) = flags.trap_code() {
+                    sink.add_trap(trap_code);
+                }
+
+                // ldaxp x27, x21, [x25]
+                sink.put4(enc_ldaxp(I64, x27wr, x21wr, x25));
+
+                // cmp x27, x26
+                Inst::AluRRR {
+                    alu_op: ALUOp::SubS,
+                    size: OperandSize::Size64,
+                    rd: xzrwr,
+                    rn: x27,
+                    rm: x26,
+                }
+                .emit(sink, emit_info, state);
+
+                // b.ne keep
+                let br_keep_offset = sink.cur_offset();
+                sink.put4(enc_conditional_br(
+                    BranchTarget::Label(keep_label),
+                    CondBrKind::Cond(Cond::Ne),
+                ));
+                sink.use_label_at_offset(br_keep_offset, keep_label, LabelUse::Branch19);
+
+                // cmp x21, x23
+                Inst::AluRRR {
+                    alu_op: ALUOp::SubS,
+                    size: OperandSize::Size64,
+                    rd: xzrwr,
+                    rn: x21,
+                    rm: x23,
+                }
+                .emit(sink, emit_info, state);
+
+                // b.ne keep
+                let br_keep_offset = sink.cur_offset();
+                sink.put4(enc_conditional_br(
+                    BranchTarget::Label(keep_label),
+                    CondBrKind::Cond(Cond::Ne),
+                ));
+                sink.use_label_at_offset(br_keep_offset, keep_label, LabelUse::Branch19);
+
+                if let Some(trap_code) = flags.trap_code() {
+                    sink.add_trap(trap_code);
+                }
+
+                // stlxp w24, x28, x22, [x25]
+                sink.put4(enc_stlxp(I64, x24wr, x28, x22, x25));
+
+                // cbnz w24, again
+                let br_again_offset = sink.cur_offset();
+                sink.put4(enc_conditional_br(
+                    BranchTarget::Label(again_label),
+                    CondBrKind::NotZero(x24, OperandSize::Size64),
+                ));
+                sink.use_label_at_offset(br_again_offset, again_label, LabelUse::Branch19);
+
+                // b out
+                let b_out_offset = sink.cur_offset();
+                sink.put4(enc_jump26(
+                    0b000101,
+                    BranchTarget::Label(out_label).as_offset26_or_zero(),
+                ));
+                sink.use_label_at_offset(b_out_offset, out_label, LabelUse::Branch26);
+
+                // keep:
+                sink.bind_label(keep_label, &mut state.ctrl_plane);
+
+                if let Some(trap_code) = flags.trap_code() {
+                    sink.add_trap(trap_code);
+                }
+
+                // stlxp w24, x27, x21, [x25]
+                sink.put4(enc_stlxp(I64, x24wr, x27, x21, x25));
+
+                // cbnz w24, again
+                let br_again_offset = sink.cur_offset();
+                sink.put4(enc_conditional_br(
+                    BranchTarget::Label(again_label),
+                    CondBrKind::NotZero(x24, OperandSize::Size64),
+                ));
+                sink.use_label_at_offset(br_again_offset, again_label, LabelUse::Branch19);
+
+                // out:
+                sink.bind_label(out_label, &mut state.ctrl_plane);
+            }
             &Inst::LoadAcquire {
                 access_ty,
                 rt,
@@ -1745,6 +2163,40 @@ impl MachInstEmit for Inst {
 
                 sink.put4(enc_ldar(access_ty, rt, rn));
             }
+            &Inst::LoadAcquire128 {
+                rt1,
+                rt2,
+                rn,
+                scratch,
+                flags,
+            } => {
+                let again_label = sink.get_label();
+
+                // again:
+                sink.bind_label(again_label, &mut state.ctrl_plane);
+
+                if let Some(trap_code) = flags.trap_code() {
+                    sink.add_trap(trap_code);
+                }
+
+                // ldaxp rt1, rt2, [rn]
+                sink.put4(enc_ldaxp(I64, rt1, rt2, rn));
+
+                if let Some(trap_code) = flags.trap_code() {
+                    sink.add_trap(trap_code);
+                }
+
+                // stxp scratch, rt1, rt2, [rn]
+                sink.put4(enc_stxp(I64, scratch, rt1.to_reg(), rt2.to_reg(), rn));
+
+                // cbnz scratch, again.
+                let br_again_offset = sink.cur_offset();
+                sink.put4(enc_conditional_br(
+                    BranchTarget::Label(again_label),
+                    CondBrKind::NotZero(scratch.to_reg(), OperandSize::Size64),
+                ));
+                sink.use_label_at_offset(br_again_offset, again_label, LabelUse::Branch19);
+            }
             &Inst::StoreRelease {
                 access_ty,
                 rt,
@@ -1756,6 +2208,40 @@ impl MachInstEmit for Inst {
                 }
 
                 sink.put4(enc_stlr(access_ty, rt, rn));
+            }
+            &Inst::StoreRelease128 {
+                rt1,
+                rt2,
+                rn,
+                scratch,
+                flags,
+            } => {
+                let again_label = sink.get_label();
+
+                // again:
+                sink.bind_label(again_label, &mut state.ctrl_plane);
+
+                if let Some(trap_code) = flags.trap_code() {
+                    sink.add_trap(trap_code);
+                }
+
+                // ldxp xzr, scratch, [rn]
+                sink.put4(enc_ldxp(I64, writable_zero_reg(), scratch, rn));
+
+                if let Some(trap_code) = flags.trap_code() {
+                    sink.add_trap(trap_code);
+                }
+
+                // stlxp scratch, rt1, rt2, [rn]
+                sink.put4(enc_stlxp(I64, scratch, rt1, rt2, rn));
+
+                // cbnz scratch, again.
+                let br_again_offset = sink.cur_offset();
+                sink.put4(enc_conditional_br(
+                    BranchTarget::Label(again_label),
+                    CondBrKind::NotZero(scratch.to_reg(), OperandSize::Size64),
+                ));
+                sink.use_label_at_offset(br_again_offset, again_label, LabelUse::Branch19);
             }
             &Inst::Fence {} => {
                 sink.put4(enc_dmb_ish()); // dmb ish
@@ -1804,6 +2290,10 @@ impl MachInstEmit for Inst {
                     FPUOp1::Abs => 0b000_11110_00_1_000001_10000,
                     FPUOp1::Neg => 0b000_11110_00_1_000010_10000,
                     FPUOp1::Sqrt => 0b000_11110_00_1_000011_10000,
+                    FPUOp1::Cvt16To32 => {
+                        debug_assert_eq!(size, ScalarSize::Size16);
+                        0b000_11110_11_1_000100_10000
+                    }
                     FPUOp1::Cvt32To64 => {
                         debug_assert_eq!(size, ScalarSize::Size32);
                         0b000_11110_00_1_000101_10000
@@ -2769,6 +3259,9 @@ impl MachInstEmit for Inst {
                     // so it is baked into top11; only Q (from `size`) is variable.
                     // top11 (Q=0) | q<<9 with bit15_10 yields 0x4E809400 for .4S/.16B.
                     VecALUModOp::Sdot => (0b000_01110_10_0, 0b100101),
+                    // USDOT Vd.4S, Vn.16B, Vm.16B (FEAT_I8MM). Same shape as
+                    // SDOT; only the opcode field differs.
+                    VecALUModOp::Usdot => (0b000_01110_10_0, 0b100111),
                 };
                 sink.put4(enc_vec_rrr(top11 | q << 9, rm, bit15_10, rn, rd));
             }
@@ -2868,55 +3361,27 @@ impl MachInstEmit for Inst {
             &Inst::MovFromNZCV { rd } => {
                 sink.put4(0xd53b4200 | machreg_to_gpr(rd.to_reg()));
             }
-            &Inst::Extend {
+            &Inst::BitfieldMove {
+                size,
+                bfm_op,
                 rd,
                 rn,
-                signed: false,
-                from_bits: 1,
-                to_bits,
+                immr,
+                imms,
             } => {
-                assert!(to_bits <= 64);
-                // Reduce zero-extend-from-1-bit to:
-                // - and rd, rn, #1
-                // Note: This is special cased as UBFX may take more cycles
-                // than AND on smaller cores.
-                let imml = ImmLogic::maybe_from_u64(1, I32).unwrap();
-                Inst::AluRRImmLogic {
-                    alu_op: ALUOp::And,
-                    size: OperandSize::Size32,
-                    rd,
-                    rn,
-                    imml,
-                }
-                .emit(sink, emit_info, state);
+                let opc = bfm_op.opc();
+                sink.put4(enc_bfm(opc, size, rd, rn, immr.value(), imms.value()));
             }
-            &Inst::Extend {
+            &Inst::BitfieldMoveMod {
+                size,
                 rd,
+                ri,
                 rn,
-                signed: false,
-                from_bits: 32,
-                to_bits: 64,
+                immr,
+                imms,
             } => {
-                let mov = Inst::Mov {
-                    size: OperandSize::Size32,
-                    rd,
-                    rm: rn,
-                };
-                mov.emit(sink, emit_info, state);
-            }
-            &Inst::Extend {
-                rd,
-                rn,
-                signed,
-                from_bits,
-                to_bits,
-            } => {
-                let (opc, size) = if signed {
-                    (0b00, OperandSize::from_bits(to_bits))
-                } else {
-                    (0b10, OperandSize::Size32)
-                };
-                sink.put4(enc_bfm(opc, size, rd, rn, 0, from_bits - 1));
+                debug_assert_eq!(rd.to_reg(), ri);
+                sink.put4(enc_bfm(0b01, size, rd, rn, immr.value(), imms.value()));
             }
             &Inst::Jump { ref dest } => {
                 let off = sink.cur_offset();
@@ -2952,12 +3417,11 @@ impl MachInstEmit for Inst {
             }
             &Inst::Call { ref info } => {
                 let start = sink.cur_offset();
-                let user_stack_map = state.take_stack_map();
                 sink.add_reloc(Reloc::Arm64Call, &info.dest, 0);
                 sink.put4(enc_jump26(0b100101, 0));
-                if let Some(s) = user_stack_map {
+                if let Some(s) = state.stack_maps.take(sink) {
                     let offset = sink.cur_offset();
-                    sink.push_user_stack_map(state, offset, s);
+                    state.stack_maps.push(sink, &state.frame_layout, offset, s);
                 }
 
                 if let Some(try_call) = info.try_call_info.as_ref() {
@@ -2968,6 +3432,7 @@ impl MachInstEmit for Inst {
                 } else {
                     sink.add_call_site();
                 }
+                state.post_call_debug_tag_offset = Some(sink.cur_offset());
 
                 if info.callee_pop_size > 0 {
                     let callee_pop_size =
@@ -2978,7 +3443,8 @@ impl MachInstEmit for Inst {
                 }
 
                 if info.patchable {
-                    sink.add_patchable_call_site(sink.cur_offset() - start);
+                    let call_len = sink.cur_offset() - start;
+                    sink.add_patchable_call_site(call_len);
                 } else {
                     // Load any stack-carried return values.
                     info.emit_retval_loads::<AArch64MachineDeps, _, _>(
@@ -3002,13 +3468,12 @@ impl MachInstEmit for Inst {
                 start_off = sink.cur_offset();
             }
             &Inst::CallInd { ref info } => {
-                let user_stack_map = state.take_stack_map();
                 sink.put4(
                     0b1101011_0001_11111_000000_00000_00000 | (machreg_to_gpr(info.dest) << 5),
                 );
-                if let Some(s) = user_stack_map {
+                if let Some(s) = state.stack_maps.take(sink) {
                     let offset = sink.cur_offset();
-                    sink.push_user_stack_map(state, offset, s);
+                    state.stack_maps.push(sink, &state.frame_layout, offset, s);
                 }
 
                 if let Some(try_call) = info.try_call_info.as_ref() {
@@ -3019,6 +3484,7 @@ impl MachInstEmit for Inst {
                 } else {
                     sink.add_call_site();
                 }
+                state.post_call_debug_tag_offset = Some(sink.cur_offset());
 
                 if info.callee_pop_size > 0 {
                     let callee_pop_size =
@@ -3066,8 +3532,31 @@ impl MachInstEmit for Inst {
             &Inst::ReturnCallInd { ref info } => {
                 emit_return_call_common_sequence(sink, emit_info, state, info);
 
+                // Indirect tail calls must use x16 or x17 when BTI is enabled
+                // so that they are compatible with the callee's `BTI C`
+                // landing pad. Other registers are only accepted by `BTI J`,
+                // which is not a valid landing pad for a function entry.
+                //
+                // x16 is the spill-temp register, which by Cranelift
+                // convention we are allowed to use as a scratch register
+                // within one VCode inst, so this is safe.
+                let dest = if emit_info.isa_flags.use_bti() {
+                    let dest = xreg(16);
+                    if info.dest != dest {
+                        Inst::Mov {
+                            size: OperandSize::Size64,
+                            rd: writable_xreg(16),
+                            rm: info.dest,
+                        }
+                        .emit(sink, emit_info, state);
+                    }
+                    dest
+                } else {
+                    info.dest
+                };
+
                 Inst::IndirectBr {
-                    rn: info.dest,
+                    rn: dest,
                     targets: vec![],
                 }
                 .emit(sink, emit_info, state);
@@ -3156,6 +3645,11 @@ impl MachInstEmit for Inst {
                 assert!(off < (1 << 20));
                 sink.put4(enc_adrp(off, rd));
             }
+            &Inst::AdrpConst { rd, constant } => {
+                // The relocation fills in the page address.
+                sink.use_constant(sink.cur_offset(), constant, Reloc::Aarch64AdrPrelPgHi21, 0);
+                sink.put4(enc_adrp(0, rd));
+            }
             &Inst::Word4 { data } => {
                 sink.put4(data);
             }
@@ -3174,25 +3668,28 @@ impl MachInstEmit for Inst {
                 // emission time, because we cannot allow the regalloc to insert spills/reloads in
                 // the middle; we depend on hardcoded PC-rel addressing below.
 
-                // Branch to default when condition code from prior comparison indicates.
-                let br =
-                    enc_conditional_br(BranchTarget::Label(default), CondBrKind::Cond(Cond::Hs));
-
-                // No need to inform the sink's branch folding logic about this branch, because it
-                // will not be merged with any other branch, flipped, or elided (it is not preceded
-                // or succeeded by any other branch). Just emit it with the label use.
-                let default_br_offset = sink.cur_offset();
-                sink.use_label_at_offset(default_br_offset, default, LabelUse::Branch19);
-                sink.put4(br);
-
-                // Overwrite the index with a zero when the above
-                // branch misspeculates (Spectre mitigation). Save the
-                // resulting index in rtmp2.
+                // The default target is stored as the last entry in the
+                // jump table (at index `targets.len()`), and we clamp the
+                // index to that entry when it is out of bounds. This avoids
+                // any conditional branch to the default target: such a
+                // branch would have limited range, and the inline jump
+                // table that follows it can be arbitrarily large.
+                //
+                // The flags are set by a prior comparison of `ridx` against
+                // `targets.len()`; "lo" (unsigned less-than) means in-bounds.
+                let default_index = u64::try_from(targets.len()).unwrap();
+                for inst in Inst::load_constant(rtmp2, default_index) {
+                    inst.emit(sink, emit_info, state);
+                }
+                // Clamp the index: in-bounds indices are kept, and
+                // out-of-bounds indices select the default entry. This is
+                // also the Spectre mitigation, since there is no
+                // conditional branch to mispredict.
                 let inst = Inst::CSel {
                     rd: rtmp2,
-                    cond: Cond::Hs,
-                    rn: zero_reg(),
-                    rm: ridx,
+                    cond: Cond::Lo,
+                    rn: ridx,
+                    rm: rtmp2.to_reg(),
                 };
                 inst.emit(sink, emit_info, state);
                 // Prevent any data value speculation if spectre mitigations are
@@ -3233,9 +3730,10 @@ impl MachInstEmit for Inst {
                     targets: vec![],
                 };
                 inst.emit(sink, emit_info, state);
-                // Emit jump table (table of 32-bit offsets).
+                // Emit jump table (table of 32-bit offsets), with the
+                // default target as the final entry.
                 let jt_off = sink.cur_offset();
-                for &target in targets.iter() {
+                for &target in targets.iter().chain(core::iter::once(&default)) {
                     let word_off = sink.cur_offset();
                     // off_into_table is an addend here embedded in the label to be later patched
                     // at the end of codegen. The offset is initially relative to this jump table
@@ -3659,6 +4157,44 @@ impl MachInstEmit for Inst {
                 .emit(sink, emit_info, state);
                 sink.bind_label(loop_end, &mut state.ctrl_plane);
             }
+
+            &Inst::InterruptPoll {
+                dst,
+                load_ptr,
+                trap_code,
+                ..
+            } => {
+                // Note: this may emit a NOP, so it must come before recording
+                // the trap below.
+                let stack_map = state.stack_maps.take(sink);
+
+                // Record the address of the load in the trap table so a signal
+                // handler can later distinguish whether a segfault is its
+                // fault.
+                sink.add_trap(trap_code);
+
+                // SIGSEGV reports the PC of the faulting load, so the stack map
+                // is associated with the load itself.
+                if let Some(stack_map) = stack_map {
+                    let offset = sink.cur_offset();
+                    state
+                        .stack_maps
+                        .push(sink, &state.frame_layout, offset, stack_map);
+                }
+
+                // Emit `ldr dst, [load_ptr]`. Reuse the `dst` address as the
+                // destination of the dead load, since we are clobbering it
+                // anyway.
+                Inst::ULoad64 {
+                    rd: dst,
+                    mem: AMode::UnsignedOffset {
+                        rn: load_ptr,
+                        uimm12: UImm12Scaled::zero(I64),
+                    },
+                    flags: MemFlagsData::trusted(),
+                }
+                .emit(sink, emit_info, state);
+            }
         }
 
         let end_off = sink.cur_offset();
@@ -3669,8 +4205,6 @@ impl MachInstEmit for Inst {
             self,
             end_off - start_off
         );
-
-        state.clear_post_insn();
     }
 
     fn pretty_print_inst(&self, state: &mut Self::State) -> String {
@@ -3679,13 +4213,13 @@ impl MachInstEmit for Inst {
 }
 
 fn emit_return_call_common_sequence<T>(
-    sink: &mut MachBuffer<Inst>,
+    sink: &mut MachBuffers<Inst>,
     emit_info: &EmitInfo,
     state: &mut EmitState,
     info: &ReturnCallInfo<T>,
 ) {
     for inst in AArch64MachineDeps::gen_clobber_restore(
-        CallConv::Tail,
+        info.call_conv,
         &emit_info.flags,
         state.frame_layout(),
     ) {

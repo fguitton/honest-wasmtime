@@ -109,6 +109,9 @@ criteria = []
 [policy.wasmtime]
 audit-as-crates-io = true
 
+[policy.wasmtime-bench-util]
+criteria = "safe-to-run"
+
 [policy.wasmtime-c-api-impl]
 audit-as-crates-io = false
 
@@ -282,16 +285,12 @@ criteria = "safe-to-deploy"
 version = "0.9.0"
 criteria = "safe-to-deploy"
 
-[[exemptions.directories-next]]
-version = "2.0.0"
+[[exemptions.directories]]
+version = "6.0.0"
 criteria = "safe-to-deploy"
 
-[[exemptions.dirs-sys-next]]
-version = "0.1.2"
-criteria = "safe-to-deploy"
-
-[[exemptions.fallible-iterator]]
-version = "0.2.0"
+[[exemptions.dirs-sys]]
+version = "0.5.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.futures-task]]
@@ -324,6 +323,10 @@ criteria = "safe-to-deploy"
 version = "2.1.0"
 criteria = "safe-to-deploy"
 
+[[exemptions.hyper-util]]
+version = "0.1.21"
+criteria = "safe-to-deploy"
+
 [[exemptions.ipnet]]
 version = "2.5.0"
 criteria = "safe-to-deploy"
@@ -336,22 +339,22 @@ criteria = "safe-to-deploy"
 version = "0.7.3"
 criteria = "safe-to-deploy"
 
-[[exemptions.listenfd]]
-version = "1.0.0"
+[[exemptions.libredox]]
+version = "0.1.25"
 criteria = "safe-to-deploy"
 
 [[exemptions.logos]]
-version = "0.14.2"
+version = "0.16.1"
 criteria = "safe-to-deploy"
 notes = "safe when forbid_unsafe feature enabled, which it is in our dep through wasm-wave"
 
 [[exemptions.logos-codegen]]
-version = "0.14.2"
+version = "0.16.1"
 criteria = "safe-to-deploy"
 notes = "safe when forbid_unsafe feature enabled, which it is in our dep through wasm-wave"
 
 [[exemptions.logos-derive]]
-version = "0.14.2"
+version = "0.16.1"
 criteria = "safe-to-deploy"
 notes = "safe when forbid_unsafe feature enabled, which it is in our dep through wasm-wave"
 
@@ -407,6 +410,10 @@ criteria = "safe-to-deploy"
 version = "0.6.5"
 criteria = "safe-to-deploy"
 
+[[exemptions.portable-atomic]]
+version = "1.15.0"
+criteria = "safe-to-deploy"
+
 [[exemptions.ppv-lite86]]
 version = "0.2.16"
 criteria = "safe-to-deploy"
@@ -436,7 +443,7 @@ version = "0.2.13"
 criteria = "safe-to-deploy"
 
 [[exemptions.redox_users]]
-version = "0.4.3"
+version = "0.5.3"
 criteria = "safe-to-deploy"
 
 [[exemptions.region]]
@@ -527,6 +534,10 @@ criteria = "safe-to-deploy"
 version = "0.4.0"
 criteria = "safe-to-deploy"
 
+[[exemptions.xed-sys]]
+version = "0.6.0+xed-2024.05.20"
+criteria = "safe-to-deploy"
+
 [[exemptions.zip]]
 version = "0.6.6"
 criteria = "safe-to-deploy"
@@ -549,4 +560,8 @@ criteria = "safe-to-deploy"
 
 [[exemptions.zstd-sys]]
 version = "2.0.9+zstd.1.5.5"
+criteria = "safe-to-deploy"
+
+[[exemptions.zstd-sys]]
+version = "2.1.2+zstd.1.5.7"
 criteria = "safe-to-deploy"

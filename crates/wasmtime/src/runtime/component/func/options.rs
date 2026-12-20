@@ -6,13 +6,12 @@ use crate::component::resources::{HostResourceData, HostResourceIndex, HostResou
 use crate::component::store::ComponentTaskState;
 use crate::component::{Instance, ResourceType, RuntimeInstance};
 use crate::prelude::*;
-use crate::runtime::vm::VMFuncRef;
 use crate::runtime::vm::component::{
-    ComponentInstance, HandleCounter, HandleTable, ResourceTables,
+    ComponentInstance, CurrentScope, HandleCounter, HandleTable, ResourceTables,
 };
+use crate::runtime::vm::{UncaughtException, VMFuncRef};
 use crate::store::{StoreId, StoreOpaque};
 use alloc::sync::Arc;
-use core::fmt;
 use core::pin::Pin;
 use core::ptr::NonNull;
 use wasmtime_environ::component::{
@@ -122,6 +121,16 @@ impl<'a, T: 'static> LowerContext<'a, T> {
         &self.instance().component().env_component().options[self.options]
     }
 
+    /// Returns a view into memory as a slice of bytes.
+    ///
+    /// # Panics
+    ///
+    /// This will panic if memory has not been configured for this lowering
+    /// (e.g. it wasn't present during the specification of canonical options).
+    pub(crate) fn as_slice(&self) -> &[u8] {
+        self.instance.options_memory(self.store.0, self.options)
+    }
+
     /// Returns a view into memory as a mutable slice of bytes.
     ///
     /// # Panics
@@ -130,6 +139,22 @@ impl<'a, T: 'static> LowerContext<'a, T> {
     /// (e.g. it wasn't present during the specification of canonical options).
     pub fn as_slice_mut(&mut self) -> &mut [u8] {
         self.instance.options_memory_mut(self.store.0, self.options)
+    }
+
+    /// Returns the `len` bytes of memory at `offset`.
+    ///
+    /// Like `as_slice_mut`, but conveys the additional information
+    /// about the range of offsets that will actually be
+    /// mutated. Useful to the runtime if memory dirtiness is being
+    /// tracked; prefer this API whenever possible.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the range is out of bounds.
+    pub(crate) fn slice_range_mut(&mut self, offset: usize, len: usize) -> &mut [u8] {
+        self.instance
+            .options_memory_range_mut(self.store.0, self.options, offset, len)
+            .expect("out-of-bounds lowering")
     }
 
     /// Invokes the memory allocation function (which is style after `realloc`)
@@ -148,6 +173,17 @@ impl<'a, T: 'static> LowerContext<'a, T> {
     ) -> Result<usize> {
         assert!(self.allow_realloc);
 
+        // All calls to `realloc` options in the canonical ABI zero out the
+        // `context.{get,set}` slots for the duration of the call. This sort of
+        // fakes a "fresh thread" for each call, but this is the only observable
+        // state so nothing else needs adjusting. Note though that the original
+        // values are preserved still to get restored after this call.
+        #[cfg(feature = "component-model-async")]
+        let orig_context = core::mem::replace(
+            self.store.0.vm_store_context_mut().component_context_mut(),
+            Default::default(),
+        );
+
         let (component, store) = self.instance.component_and_store_mut(self.store.0);
         let instance = self.instance.id().get(store);
         let options = &component.env_component().options[self.options];
@@ -157,42 +193,58 @@ impl<'a, T: 'static> LowerContext<'a, T> {
             CanonicalOptionsDataModel::LinearMemory(m) => m.realloc.unwrap(),
         };
         let realloc = instance.runtime_realloc(realloc);
+        let mut flags = instance.instance_flags(options.instance);
 
-        let result = if cfg!(feature = "component-model-memory64-only") {
-            type ReallocFunc = crate::TypedFunc<(u64, u64, u64, u64), u64>;
-            let params = (
-                old as u64,
-                old_size as u64,
-                u64::from(old_align),
-                new_size as u64,
+        #[cfg(feature = "component-model-memory64-only")]
+        type Size = u64;
+        #[cfg(not(feature = "component-model-memory64-only"))]
+        type Size = u32;
+        let params = (
+            Size::try_from(old)?,
+            Size::try_from(old_size)?,
+            Size::from(old_align),
+            Size::try_from(new_size)?,
+        );
+
+        type ReallocFunc = crate::TypedFunc<(Size, Size, Size, Size), Size>;
+
+        // Invoke the wasm malloc function using its raw and statically known
+        // signature.
+        //
+        // Per the canonical ABI `realloc` always runs with `may_leave` cleared
+        // so it can't call imports or intrinsics.
+        let result = unsafe {
+            let prev_may_leave = flags.may_leave();
+            flags.set_may_leave(false);
+            let result = ReallocFunc::call_raw(
+                &mut StoreContextMut(store),
+                &realloc_ty,
+                realloc,
+                params,
+                UncaughtException::Trap,
             );
-            // Signature authenticated by the component validator and the closed profile.
-            usize::try_from(unsafe {
-                ReallocFunc::call_raw(&mut StoreContextMut(store), &realloc_ty, realloc, params)?
-            })?
-        } else {
-            type ReallocFunc = crate::TypedFunc<(u32, u32, u32, u32), u32>;
-            let params = (
-                u32::try_from(old)?,
-                u32::try_from(old_size)?,
-                old_align,
-                u32::try_from(new_size)?,
-            );
-            usize::try_from(unsafe {
-                ReallocFunc::call_raw(&mut StoreContextMut(store), &realloc_ty, realloc, params)?
-            })?
+            flags.set_may_leave(prev_may_leave);
+            usize::try_from(result?)?
         };
         if result % (old_align as usize) != 0 {
             bail!("realloc return: result not aligned");
         }
 
         if self
-            .as_slice_mut()
-            .get_mut(result..)
-            .and_then(|s| s.get_mut(..new_size))
+            .as_slice()
+            .get(result..)
+            .and_then(|s| s.get(..new_size))
             .is_none()
         {
             bail!("realloc return: beyond end of memory")
+        }
+
+        // Note that this restoration isn't part of a `Drop` guard which works
+        // because once a component traps it's locked-down and inaccessible, so
+        // it's ok if this isn't restored.
+        #[cfg(feature = "component-model-async")]
+        {
+            *self.store.0.vm_store_context_mut().component_context_mut() = orig_context;
         }
 
         Ok(result)
@@ -219,7 +271,7 @@ impl<'a, T: 'static> LowerContext<'a, T> {
         // For now I figure we can leave in this bounds check and if it becomes
         // an issue we can optimize further later, probably with judicious use
         // of `unsafe`.
-        self.as_slice_mut()[offset..].first_chunk_mut().unwrap()
+        self.slice_range_mut(offset, N).try_into().unwrap()
     }
 
     /// Lowers an `own` resource into the guest, converting the `rep` specified
@@ -316,7 +368,7 @@ impl<'a, T: 'static> LowerContext<'a, T> {
 #[doc(hidden)]
 pub struct LiftContext<'a> {
     store_id: StoreId,
-    current_scope_id: Option<u32>,
+    current_scope: Option<CurrentScope>,
     /// Like lowering, lifting always has options configured.
     options: OptionsIndex,
 
@@ -352,7 +404,17 @@ impl<'a> LiftContext<'a> {
     ) -> Result<LiftContext<'a>> {
         let store_id = store.id();
         let hostcall_fuel = store.hostcall_fuel();
-        let current_scope_id = store.current_scope_id()?;
+        let current_scope = store.current_scope()?;
+
+        // Computing the scope forces any deferred thread, so host lifts never
+        // record lazy lends and always see a complete `lend_count`.
+        debug_assert!(
+            !store
+                .vm_store_context_mut()
+                .current_thread_mut()
+                .is_deferred()
+        );
+
         // From `&mut StoreOpaque` provided the goal here is to project out
         // three different disjoint fields owned by the store: memory,
         // `CallContexts`, and `HandleTable`. There's no native API for that
@@ -367,7 +429,7 @@ impl<'a> LiftContext<'a> {
 
         Ok(LiftContext {
             store_id,
-            current_scope_id,
+            current_scope,
             memory,
             options,
             types: component.types(),
@@ -420,15 +482,10 @@ impl<'a> LiftContext<'a> {
     #[cfg(feature = "component-model-async")]
     pub(crate) fn concurrent_state_and_instance_mut(
         &mut self,
-    ) -> (
-        &mut ConcurrentState,
-        Pin<&mut ComponentInstance>,
-        &mut HandleCounter,
-    ) {
+    ) -> (&mut ConcurrentState, Pin<&mut ComponentInstance>) {
         (
             self.task_state.concurrent_state_mut(),
             self.instance.as_mut(),
-            self.handle_counter,
         )
     }
 
@@ -491,8 +548,8 @@ impl<'a> LiftContext<'a> {
                 host_table: self.host_table,
                 handle_counter: self.handle_counter,
                 task_state: self.task_state,
-                guest: Some(self.instance.as_mut().instance_states()),
-                current_scope_id: self.current_scope_id,
+                guest: Some(self.instance.as_mut()),
+                current_scope: self.current_scope,
             },
             self.host_resource_data,
         )
@@ -513,7 +570,7 @@ impl<'a> LiftContext<'a> {
     pub fn consume_fuel(&mut self, amt: usize) -> Result<()> {
         match self.hostcall_fuel.checked_sub(amt) {
             Some(new) => self.hostcall_fuel = new,
-            None => bail!(HostcallFuelExhausted),
+            None => bail!(crate::Trap::HostcallFuelExhausted),
         }
         Ok(())
     }
@@ -528,22 +585,7 @@ impl<'a> LiftContext<'a> {
         // least 1.
         match len.checked_mul(size.max(1)) {
             Some(bytes) => self.consume_fuel(bytes),
-            None => bail!(HostcallFuelExhausted),
+            None => bail!(crate::Trap::HostcallFuelExhausted),
         }
     }
 }
-
-#[derive(Debug)]
-struct HostcallFuelExhausted;
-
-impl fmt::Display for HostcallFuelExhausted {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "too much data is being copied between the host and the guest: \
-             fuel allocated for hostcalls has been exhausted"
-        )
-    }
-}
-
-impl core::error::Error for HostcallFuelExhausted {}

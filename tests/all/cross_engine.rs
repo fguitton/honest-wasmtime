@@ -231,9 +231,7 @@ fn add_breakpoint_rejects_foreign_module() -> Result<()> {
     let foreign = Module::new(&b, r#"(module (func (export "f") (param f64)))"#)?;
 
     store
-        .edit_breakpoints()
-        .unwrap()
-        .add_breakpoint(&foreign, ModulePC::new(0))
+        .edit_breakpoints(|edit| edit.add_breakpoint(&foreign, ModulePC::new(0)))
         .unwrap_err()
         .assert_contains("cross-`Engine`");
 
@@ -250,9 +248,7 @@ fn remove_breakpoint_rejects_foreign_module() -> Result<()> {
     let foreign = Module::new(&b, r#"(module (func (export "f") (param f64)))"#)?;
 
     store
-        .edit_breakpoints()
-        .unwrap()
-        .remove_breakpoint(&foreign, ModulePC::new(0))
+        .edit_breakpoints(|edit| edit.remove_breakpoint(&foreign, ModulePC::new(0)))
         .unwrap_err()
         .assert_contains("cross-`Engine`");
 
@@ -270,6 +266,37 @@ fn component_linker_instantiate_pre_rejects_foreign_component() -> Result<()> {
         .err()
         .expect("should reject a component from a different engine")
         .assert_contains("cross-`Engine`");
+
+    Ok(())
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn component_linker_module_rejects_foreign_module() -> Result<()> {
+    let (a, b) = engine_pair();
+    let foreign = Module::new(&b, "(module (func (export \"f\") (param i64)))")?;
+
+    assert!(
+        ComponentLinker::<()>::new(&a)
+            .root()
+            .module("m", &foreign)
+            .is_err()
+    );
+
+    Ok(())
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn component_linker_substituted_component_type_rejects_foreign_component() -> Result<()> {
+    let (a, b) = engine_pair();
+    let foreign = Component::new(&b, COLLIDING_COMPONENT)?;
+
+    assert!(
+        ComponentLinker::<()>::new(&a)
+            .substituted_component_type(&foreign)
+            .is_err()
+    );
 
     Ok(())
 }
@@ -320,7 +347,7 @@ fn table_new_rejects_foreign_type() -> Result<()> {
         )],
     )?;
     let foreign_heap_ty = HeapType::ConcreteStruct(foreign_struct);
-    let foreign_ty = TableType::new(RefType::new(true, foreign_heap_ty.clone()), 0, None);
+    let foreign_ty = TableType::new(RefType::new(true, foreign_heap_ty.clone()), 0, None)?;
 
     Table::new(&mut store, foreign_ty, Ref::null(&foreign_heap_ty))
         .unwrap_err()
@@ -346,7 +373,7 @@ async fn table_new_async_rejects_foreign_type() -> Result<()> {
         )],
     )?;
     let foreign_heap_ty = HeapType::ConcreteStruct(foreign_struct);
-    let foreign_ty = TableType::new(RefType::new(true, foreign_heap_ty.clone()), 0, None);
+    let foreign_ty = TableType::new(RefType::new(true, foreign_heap_ty.clone()), 0, None)?;
 
     Table::new_async(&mut store, foreign_ty, Ref::null(&foreign_heap_ty))
         .await
@@ -424,4 +451,33 @@ fn exn_ref_pre_rejects_foreign_type() {
     let foreign_ty = ExnType::new(&b, [ValType::I32]).unwrap();
 
     let _ = ExnRefPre::new(&mut store, foreign_ty);
+}
+
+#[test]
+#[should_panic = "supertype.comes_from_same_engine(engine)"]
+fn struct_type_rejects_foreign_supertype() {
+    let (a, b) = engine_pair();
+    let i32_field = || FieldType::new(Mutability::Const, StorageType::ValType(ValType::I32));
+    let i64_field = || FieldType::new(Mutability::Var, StorageType::ValType(ValType::I64));
+
+    // Give engine A an unrelated type at the same index as the foreign
+    // supertype, so that interpreting the foreign index in engine A's registry
+    // would find this type.
+    let _local_ty = StructType::with_finality_and_supertype(
+        &a,
+        Finality::NonFinal,
+        None,
+        [i64_field(), i64_field(), i64_field()],
+    )
+    .unwrap();
+    let foreign_supertype =
+        StructType::with_finality_and_supertype(&b, Finality::NonFinal, None, [i32_field()])
+            .unwrap();
+
+    let _ = StructType::with_finality_and_supertype(
+        &a,
+        Finality::Final,
+        Some(&foreign_supertype),
+        [i32_field()],
+    );
 }

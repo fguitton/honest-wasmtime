@@ -246,7 +246,7 @@ generate_trap_type! {
         SubtaskDropNotResolved = "cannot drop a subtask which has not yet resolved",
 
         /// Start function does not match the expected type.
-        ThreadNewIndirectInvalidType = "start function does not match expected type (currently only `(i32) -> ()` is supported)",
+        ThreadNewIndirectInvalidType = "start function does not match expected type",
 
         /// The start function index points to an uninitialized function.
         ThreadNewIndirectUninitialized = "the start function index points to an uninitialized function",
@@ -278,6 +278,30 @@ generate_trap_type! {
 
         /// An exception propagated out of a component without being caught.
         UncaughtException = "uncaught exception propagated out of component",
+
+        /// Guest attempted to read from a stream after being notified that the
+        /// writable end was dropped.
+        ReadFromDroppedStream = "cannot read from stream after being notified that the writable end dropped",
+
+        /// Guest attempted to write to a stream after being notified that the
+        /// readable end was dropped.
+        WriteToDroppedStream = "cannot write to stream after being notified that the readable end dropped",
+
+        /// Guest attempted to write to a future after being notified that the
+        /// readable end was dropped.
+        WriteToDroppedFuture = "cannot write to future after previous write succeeded or readable end dropped",
+
+        /// Guest attempted to lift a stream after being notified that the
+        /// writable end was dropped.
+        LiftDroppedStream = "cannot lift stream after being notified that the writable end dropped",
+
+        /// `task.return` or `task.cancel` was called by a task which was not
+        /// created by an `async`-lifted export.
+        TaskReturnOrCancelSyncLifted = "`task.return` or `task.cancel` called by a task which was not lifted with `async`",
+
+        /// More data was copied between the host and the guest, or between
+        /// two guests, than the store's hostcall fuel allows.
+        HostcallFuelExhausted = "too much data is being copied between the host and the guest: fuel allocated for hostcalls has been exhausted",
 
         // if adding a variant here be sure to update `trap.rs` and `trap.h` as
         // mentioned above

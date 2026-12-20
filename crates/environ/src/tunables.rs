@@ -99,6 +99,9 @@ define_tunables! {
         /// Whether or not we use epoch-based interruption.
         pub epoch_interruption: bool,
 
+        /// Whether to generate the polling code to support MMU interruption.
+        pub mmu_interruption: bool,
+
         /// Whether or not linear memories are allowed to be reallocated after
         /// initial allocation at runtime.
         pub memory_may_move: bool,
@@ -151,9 +154,23 @@ define_tunables! {
         /// enabled.
         pub concurrency_support: bool,
 
-        /// Whether recording in RR is enabled or not. This is used primarily
-        /// to signal checksum computation for compiled artifacts.
-        pub recording: bool,
+        /// Whether compiled code checks a linear memory's shadow before each
+        /// store, for watchpoints.
+        pub memory_watchpoints: bool,
+
+        /// Whether compiled code is for recording, for replaying, or for
+        /// neither.
+        pub rr: Option<RrConfig>,
+
+        /// Whether compiled stack-switching instructions must emit the
+        /// AddressSanitizer fiber-switch handshake expected by this runtime.
+        ///
+        /// This setting defaults to how Wasmtime was built (`cfg(asan)`)
+        /// and can be overridden with `Config::asan_compatible_code`. It is
+        /// checked when deserializing artifacts so that the compiled
+        /// artifact and runtime agree, e.g. it prevents running a non-ASan
+        /// artifact on an ASan-enabled runtime.
+        pub asan_stack_switching: bool,
 
         /// An allocation counter that triggers GC when it reaches zero.
         ///
@@ -262,6 +279,7 @@ impl Tunables {
             consume_fuel: false,
             operator_cost: OperatorCostStrategy::Default,
             epoch_interruption: false,
+            mmu_interruption: false,
             memory_may_move: true,
             guard_before_linear_memory: true,
             table_lazy_init: true,
@@ -276,7 +294,9 @@ impl Tunables {
             inlining_sum_size_threshold: 2000,
             debug_guest: false,
             concurrency_support: true,
-            recording: false,
+            memory_watchpoints: false,
+            rr: None,
+            asan_stack_switching: false,
             gc_zeal_alloc_counter: None,
             gc_heap_reservation: 0,
             gc_heap_guard_size: 0,
@@ -385,6 +405,11 @@ impl<'a> MemoryTunables<'a> {
         Self { tunables, kind }
     }
 
+    /// Whether compiled code checks this memory's shadow for watchpoints.
+    pub fn watchpoints(&self) -> bool {
+        self.tunables.memory_watchpoints && self.kind == MemoryKind::LinearMemory
+    }
+
     /// The virtual memory reservation for this kind of memory.
     pub fn reservation(&self) -> u64 {
         match self.kind {
@@ -418,12 +443,35 @@ impl<'a> MemoryTunables<'a> {
         }
     }
 
+    /// Kind of memory these tunables are for.
+    pub fn kind(&self) -> MemoryKind {
+        self.kind
+    }
+
     /// Get the underlying tunables.
     ///
     /// This is ONLY for accessing tunable fields that DO NOT come in a
     /// linear-memory flavor and a GC-heap flavor.
     pub fn tunables(&self) -> &'a Tunables {
         self.tunables
+    }
+}
+
+/// Configuration for record/replay.
+#[derive(Clone, Copy, Hash, Serialize, Deserialize, Debug, PartialEq, Eq)]
+pub enum RrConfig {
+    /// Stores can record, when they are created with `Store::new_recording`.
+    Recording,
+    /// Stores can replay recordings.
+    Replaying,
+}
+
+impl fmt::Display for RrConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            RrConfig::Recording => write!(f, "recording"),
+            RrConfig::Replaying => write!(f, "replaying"),
+        }
     }
 }
 
@@ -540,6 +588,88 @@ impl OperatorCostStrategy {
             OperatorCostStrategy::Default => default_operator_cost(op),
         }
     }
+
+    /// Get the costs of work whose size is only known at runtime.
+    pub fn variable(&self) -> &VariableOperatorCost {
+        match self {
+            OperatorCostStrategy::Table(cost) => &cost.variable,
+            OperatorCostStrategy::Default => &DEFAULT_VARIABLE_OPERATOR_COST,
+        }
+    }
+}
+
+const DEFAULT_VARIABLE_OPERATOR_COST: VariableOperatorCost = VariableOperatorCost::new();
+
+/// Fuel costs for operators whose work is proportional to a runtime operand.
+///
+/// These costs are charged in addition to the corresponding flat cost in
+/// [`OperatorCost`].
+#[derive(Clone, Hash, Serialize, Deserialize, Debug, PartialEq, Eq)]
+pub struct VariableOperatorCost {
+    /// Cost per byte copied by `memory.copy`.
+    pub memory_copy_per_byte: u8,
+    /// Cost per byte written by `memory.fill`.
+    pub memory_fill_per_byte: u8,
+    /// Cost per byte copied by `memory.init`.
+    pub memory_init_per_byte: u8,
+    /// Cost per page requested by `memory.grow`.
+    pub memory_grow_per_page: u8,
+
+    /// Cost per element copied by `table.copy`.
+    pub table_copy_per_element: u8,
+    /// Cost per element written by `table.fill`.
+    pub table_fill_per_element: u8,
+    /// Cost per element copied by `table.init`.
+    pub table_init_per_element: u8,
+    /// Cost per element requested by `table.grow`.
+    pub table_grow_per_element: u8,
+
+    /// Cost per element copied by `array.copy`.
+    pub array_copy_per_element: u8,
+    /// Cost per element written by `array.fill`.
+    pub array_fill_per_element: u8,
+    /// Cost per element initialized by `array.new_data`.
+    pub array_new_data_per_element: u8,
+    /// Cost per element initialized by `array.init_data`.
+    pub array_init_data_per_element: u8,
+    /// Cost per element initialized by `array.new_elem`.
+    pub array_new_elem_per_element: u8,
+    /// Cost per element initialized by `array.init_elem`.
+    pub array_init_elem_per_element: u8,
+    /// Cost per element initialized by `array.new_default`.
+    pub array_new_default_per_element: u8,
+    /// Cost per element initialized by `array.new`.
+    pub array_new_per_element: u8,
+}
+
+impl VariableOperatorCost {
+    /// Creates the default variable-cost table.
+    pub const fn new() -> Self {
+        Self {
+            memory_copy_per_byte: 1,
+            memory_fill_per_byte: 1,
+            memory_init_per_byte: 1,
+            memory_grow_per_page: 1,
+            table_copy_per_element: 1,
+            table_fill_per_element: 1,
+            table_init_per_element: 1,
+            table_grow_per_element: 1,
+            array_copy_per_element: 1,
+            array_fill_per_element: 1,
+            array_new_data_per_element: 1,
+            array_init_data_per_element: 1,
+            array_new_elem_per_element: 1,
+            array_init_elem_per_element: 1,
+            array_new_default_per_element: 1,
+            array_new_per_element: 1,
+        }
+    }
+}
+
+impl Default for VariableOperatorCost {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 const fn default_operator_cost(op: &Operator) -> i64 {
@@ -608,6 +738,8 @@ macro_rules! define_operator_cost {
             $(
                 pub $op: u8,
             )*
+            /// Costs for work whose size is only known at runtime.
+            pub variable: VariableOperatorCost,
         }
 
         impl OperatorCost {
@@ -629,6 +761,7 @@ macro_rules! define_operator_cost {
                     $(
                         $op: default_cost!($op),
                     )*
+                    variable: VariableOperatorCost::new(),
                 }
             }
         }

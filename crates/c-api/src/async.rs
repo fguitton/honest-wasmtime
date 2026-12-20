@@ -140,7 +140,9 @@ async fn invoke_c_async_callback<'a>(
         &mut trap,
         &mut continuation,
     );
-    continuation.await;
+    if trap.is_none() {
+        continuation.await;
+    }
 
     if let Some(trap) = trap {
         return Err(trap.error);
@@ -231,7 +233,10 @@ async fn do_func_call_async(
 ) {
     let mut params = mem::take(&mut store.as_context_mut().data_mut().wasm_val_storage);
     let (wt_params, wt_results) = translate_args(&mut params, args, results.len());
-    let result = func.call_async(&mut store, wt_params, wt_results).await;
+    let result = match func.call_async(&mut store, wt_params, wt_results).await {
+        Ok(()) => Val::ensure_all_rooted(&mut store, wt_results),
+        Err(err) => Err(err),
+    };
 
     match result {
         Ok(()) => {
@@ -288,9 +293,9 @@ pub unsafe extern "C" fn wasmtime_linker_define_async_func(
     finalizer: Option<extern "C" fn(*mut std::ffi::c_void)>,
 ) -> Option<Box<wasmtime_error_t>> {
     let ty = ty.ty().ty(linker.linker.engine());
+    let cb = c_async_callback_to_rust_fn(callback, data, finalizer);
     let module = to_str!(module, module_len);
     let name = to_str!(name, name_len);
-    let cb = c_async_callback_to_rust_fn(callback, data, finalizer);
 
     handle_result(
         linker.linker.func_new_async(module, name, ty, cb),

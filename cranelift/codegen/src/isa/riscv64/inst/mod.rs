@@ -819,15 +819,10 @@ impl MachInst for Inst {
         vec![vec![0x13, 0x00, 0x00, 0x00]]
     }
 
-    fn rc_for_type(ty: Type) -> CodegenResult<(&'static [RegClass], &'static [Type])> {
-        match ty {
-            I8 => Ok((&[RegClass::Int], &[I8])),
-            I16 => Ok((&[RegClass::Int], &[I16])),
-            I32 => Ok((&[RegClass::Int], &[I32])),
-            I64 => Ok((&[RegClass::Int], &[I64])),
-            F16 => Ok((&[RegClass::Float], &[F16])),
-            F32 => Ok((&[RegClass::Float], &[F32])),
-            F64 => Ok((&[RegClass::Float], &[F64])),
+    fn rc_for_type(ty: &Type) -> CodegenResult<(&[RegClass], &[Type])> {
+        match *ty {
+            I8 | I16 | I32 | I64 => Ok((&[RegClass::Int], core::slice::from_ref(ty))),
+            F16 | F32 | F64 => Ok((&[RegClass::Float], core::slice::from_ref(ty))),
             // FIXME(#8312): Add support for Q extension
             F128 | I128 => Ok((&[RegClass::Int, RegClass::Int], &[I64, I64])),
             _ if ty.is_vector() => {
@@ -870,10 +865,6 @@ impl MachInst for Inst {
         // deferred trap, and a handful of fixups whose worst-case veneers
         // are 8 bytes apiece. Sized comfortably to cover real cases.
         128
-    }
-
-    fn ref_type_regclass(_settings: &settings::Flags) -> RegClass {
-        RegClass::Int
     }
 
     fn function_alignment() -> FunctionAlignment {
@@ -1840,6 +1831,12 @@ impl MachInstLabelUse for LabelUse {
     fn from_reloc(reloc: Reloc, addend: Addend) -> Option<LabelUse> {
         match (reloc, addend) {
             (Reloc::RiscvCallPlt, _) => Some(Self::PCRel32),
+            (Reloc::RiscvPCRelHi20, 0) => Some(Self::PCRelHi20),
+            // Note that, unlike `R_RISCV_PCREL_LO12_I`, `PCRelLo12I` is
+            // resolved against the final target rather than the label of the
+            // paired `auipc`, which must be the immediately preceding
+            // instruction. This is the shape of `LoadExtNameNear`.
+            (Reloc::RiscvPCRelLo12I, 0) => Some(Self::PCRelLo12I),
             _ => None,
         }
     }

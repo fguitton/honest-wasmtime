@@ -21,7 +21,7 @@
 ;;
 ;; wasm[0]::function[1]:
 ;;       ldur    x16, [x2, #8]
-;;       ldur    x16, [x16, #0x18]
+;;       ldur    x16, [x16, #0x10]
 ;;       add     x16, x16, #0x30
 ;;       cmp     sp, x16
 ;;       b.hs    #0x38

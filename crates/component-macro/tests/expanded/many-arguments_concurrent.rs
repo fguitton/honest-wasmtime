@@ -238,8 +238,11 @@ pub mod foo {
                 #[component(name = "a20")]
                 pub a20: wasmtime::component::__internal::String,
             }
-            impl core::fmt::Debug for BigStruct {
-                fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            impl ::core::fmt::Debug for BigStruct {
+                fn fmt(
+                    &self,
+                    f: &mut ::core::fmt::Formatter<'_>,
+                ) -> ::core::fmt::Result {
                     f.debug_struct("BigStruct")
                         .field("a1", &self.a1)
                         .field("a2", &self.a2)
@@ -352,10 +355,10 @@ pub mod foo {
                             let access_cx = wasmtime::AsContextMut::as_context_mut(
                                 &mut caller,
                             );
-                            let host = wasmtime::component::Access::new(
-                                access_cx,
-                                host_getter,
-                            );
+                            let host = wasmtime::component::Access::<
+                                T,
+                                D,
+                            >::new(access_cx, host_getter);
                             let r = <D as HostWithStore<
                                 T,
                             >>::many_args(
@@ -392,10 +395,10 @@ pub mod foo {
                             let access_cx = wasmtime::AsContextMut::as_context_mut(
                                 &mut caller,
                             );
-                            let host = wasmtime::component::Access::new(
-                                access_cx,
-                                host_getter,
-                            );
+                            let host = wasmtime::component::Access::<
+                                T,
+                                D,
+                            >::new(access_cx, host_getter);
                             let r = <D as HostWithStore<T>>::big_argument(host, arg0)
                                 .await;
                             Ok(r)
@@ -473,11 +476,11 @@ pub mod exports {
                     #[component(name = "a20")]
                     pub a20: wasmtime::component::__internal::String,
                 }
-                impl core::fmt::Debug for BigStruct {
+                impl ::core::fmt::Debug for BigStruct {
                     fn fmt(
                         &self,
-                        f: &mut core::fmt::Formatter<'_>,
-                    ) -> core::fmt::Result {
+                        f: &mut ::core::fmt::Formatter<'_>,
+                    ) -> ::core::fmt::Result {
                         f.debug_struct("BigStruct")
                             .field("a1", &self.a1)
                             .field("a2", &self.a2)

@@ -7,13 +7,12 @@ use crate::p2;
 use crate::p2::bindings::http::types as p2_types;
 #[cfg(feature = "p3")]
 use crate::p3;
-use bytes::Bytes;
+use crate::{WasiBody, WasiHttpCtxView};
 use futures::{
     channel::oneshot,
     future::{Either, FutureExt},
     stream::{FuturesUnordered, Stream},
 };
-use http_body_util::{BodyExt, combinators::UnsyncBoxBody};
 #[cfg(feature = "p3")]
 use p3::bindings::http::types as p3_types;
 use std::collections::VecDeque;
@@ -30,264 +29,17 @@ use std::sync::{
 };
 use std::task::{Context, Poll};
 use std::time::Instant;
-use tokio::sync::Notify;
-use wasmtime::component::{Accessor, GuestTaskId, Resource, TypedFuncCallConcurrent};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
+use wasmtime::component::{Accessor, Resource, TaskGroupId, TypedFuncCallConcurrent};
 #[cfg(feature = "p2")]
 use wasmtime::error::Context as _;
 use wasmtime::{AsContextMut, Result, Store, StoreContextMut, format_err};
 
-/// Represents either a `wasi:http/types@0.2.x` or `wasi:http/types@0.3.x` `error-code`.
-pub enum ErrorCode {
-    /// A `wasi:http/types@0.2.x` `error-code`.
-    #[cfg(feature = "p2")]
-    P2(p2_types::ErrorCode),
-    /// A `wasi:http/types@0.3.x` `error-code`.
-    #[cfg(feature = "p3")]
-    P3(p3_types::ErrorCode),
-}
-
-#[cfg(feature = "p2")]
-impl From<p2_types::ErrorCode> for ErrorCode {
-    fn from(code: p2_types::ErrorCode) -> Self {
-        Self::P2(code)
-    }
-}
-
-#[cfg(feature = "p3")]
-impl From<p3_types::ErrorCode> for ErrorCode {
-    fn from(code: p3_types::ErrorCode) -> Self {
-        Self::P3(code)
-    }
-}
-
-#[cfg(feature = "p2")]
-impl From<ErrorCode> for p2_types::ErrorCode {
-    fn from(code: ErrorCode) -> p2_types::ErrorCode {
-        match code {
-            ErrorCode::P2(code) => code,
-            #[cfg(feature = "p3")]
-            ErrorCode::P3(code) => code.into(),
-        }
-    }
-}
-
-#[cfg(feature = "p3")]
-impl From<ErrorCode> for p3_types::ErrorCode {
-    fn from(code: ErrorCode) -> p3_types::ErrorCode {
-        match code {
-            #[cfg(feature = "p2")]
-            ErrorCode::P2(code) => code.into(),
-            ErrorCode::P3(code) => code,
-        }
-    }
-}
-
-#[cfg(all(feature = "p2", feature = "p3"))]
-impl From<p2_types::ErrorCode> for p3_types::ErrorCode {
-    fn from(code: p2_types::ErrorCode) -> Self {
-        match code {
-            p2_types::ErrorCode::DnsTimeout => Self::DnsTimeout,
-            p2_types::ErrorCode::DnsError(payload) => Self::DnsError(p3_types::DnsErrorPayload {
-                rcode: payload.rcode,
-                info_code: payload.info_code,
-            }),
-            p2_types::ErrorCode::DestinationNotFound => Self::DestinationNotFound,
-            p2_types::ErrorCode::DestinationUnavailable => Self::DestinationUnavailable,
-            p2_types::ErrorCode::DestinationIpProhibited => Self::DestinationIpProhibited,
-            p2_types::ErrorCode::DestinationIpUnroutable => Self::DestinationIpUnroutable,
-            p2_types::ErrorCode::ConnectionRefused => Self::ConnectionRefused,
-            p2_types::ErrorCode::ConnectionTerminated => Self::ConnectionTerminated,
-            p2_types::ErrorCode::ConnectionTimeout => Self::ConnectionTimeout,
-            p2_types::ErrorCode::ConnectionReadTimeout => Self::ConnectionReadTimeout,
-            p2_types::ErrorCode::ConnectionWriteTimeout => Self::ConnectionWriteTimeout,
-            p2_types::ErrorCode::ConnectionLimitReached => Self::ConnectionLimitReached,
-            p2_types::ErrorCode::TlsProtocolError => Self::TlsProtocolError,
-            p2_types::ErrorCode::TlsCertificateError => Self::TlsCertificateError,
-            p2_types::ErrorCode::TlsAlertReceived(payload) => {
-                Self::TlsAlertReceived(p3_types::TlsAlertReceivedPayload {
-                    alert_id: payload.alert_id,
-                    alert_message: payload.alert_message,
-                })
-            }
-            p2_types::ErrorCode::HttpRequestDenied => Self::HttpRequestDenied,
-            p2_types::ErrorCode::HttpRequestLengthRequired => Self::HttpRequestLengthRequired,
-            p2_types::ErrorCode::HttpRequestBodySize(payload) => Self::HttpRequestBodySize(payload),
-            p2_types::ErrorCode::HttpRequestMethodInvalid => Self::HttpRequestMethodInvalid,
-            p2_types::ErrorCode::HttpRequestUriInvalid => Self::HttpRequestUriInvalid,
-            p2_types::ErrorCode::HttpRequestUriTooLong => Self::HttpRequestUriTooLong,
-            p2_types::ErrorCode::HttpRequestHeaderSectionSize(payload) => {
-                Self::HttpRequestHeaderSectionSize(payload)
-            }
-            p2_types::ErrorCode::HttpRequestHeaderSize(payload) => {
-                Self::HttpRequestHeaderSize(payload.map(|payload| p3_types::FieldSizePayload {
-                    field_name: payload.field_name,
-                    field_size: payload.field_size,
-                }))
-            }
-            p2_types::ErrorCode::HttpRequestTrailerSectionSize(payload) => {
-                Self::HttpRequestTrailerSectionSize(payload)
-            }
-            p2_types::ErrorCode::HttpRequestTrailerSize(payload) => {
-                Self::HttpRequestTrailerSize(p3_types::FieldSizePayload {
-                    field_name: payload.field_name,
-                    field_size: payload.field_size,
-                })
-            }
-            p2_types::ErrorCode::HttpResponseIncomplete => Self::HttpResponseIncomplete,
-            p2_types::ErrorCode::HttpResponseHeaderSectionSize(payload) => {
-                Self::HttpResponseHeaderSectionSize(payload)
-            }
-            p2_types::ErrorCode::HttpResponseHeaderSize(payload) => {
-                Self::HttpResponseHeaderSize(p3_types::FieldSizePayload {
-                    field_name: payload.field_name,
-                    field_size: payload.field_size,
-                })
-            }
-            p2_types::ErrorCode::HttpResponseBodySize(payload) => {
-                Self::HttpResponseBodySize(payload)
-            }
-            p2_types::ErrorCode::HttpResponseTrailerSectionSize(payload) => {
-                Self::HttpResponseTrailerSectionSize(payload)
-            }
-            p2_types::ErrorCode::HttpResponseTrailerSize(payload) => {
-                Self::HttpResponseTrailerSize(p3_types::FieldSizePayload {
-                    field_name: payload.field_name,
-                    field_size: payload.field_size,
-                })
-            }
-            p2_types::ErrorCode::HttpResponseTransferCoding(payload) => {
-                Self::HttpResponseTransferCoding(payload)
-            }
-            p2_types::ErrorCode::HttpResponseContentCoding(payload) => {
-                Self::HttpResponseContentCoding(payload)
-            }
-            p2_types::ErrorCode::HttpResponseTimeout => Self::HttpResponseTimeout,
-            p2_types::ErrorCode::HttpUpgradeFailed => Self::HttpUpgradeFailed,
-            p2_types::ErrorCode::HttpProtocolError => Self::HttpProtocolError,
-            p2_types::ErrorCode::LoopDetected => Self::LoopDetected,
-            p2_types::ErrorCode::ConfigurationError => Self::ConfigurationError,
-            p2_types::ErrorCode::InternalError(payload) => Self::InternalError(payload),
-        }
-    }
-}
-
-#[cfg(all(feature = "p2", feature = "p3"))]
-impl From<p3_types::ErrorCode> for p2_types::ErrorCode {
-    fn from(code: p3_types::ErrorCode) -> Self {
-        match code {
-            p3_types::ErrorCode::DnsTimeout => Self::DnsTimeout,
-            p3_types::ErrorCode::DnsError(payload) => Self::DnsError(p2_types::DnsErrorPayload {
-                rcode: payload.rcode,
-                info_code: payload.info_code,
-            }),
-            p3_types::ErrorCode::DestinationNotFound => Self::DestinationNotFound,
-            p3_types::ErrorCode::DestinationUnavailable => Self::DestinationUnavailable,
-            p3_types::ErrorCode::DestinationIpProhibited => Self::DestinationIpProhibited,
-            p3_types::ErrorCode::DestinationIpUnroutable => Self::DestinationIpUnroutable,
-            p3_types::ErrorCode::ConnectionRefused => Self::ConnectionRefused,
-            p3_types::ErrorCode::ConnectionTerminated => Self::ConnectionTerminated,
-            p3_types::ErrorCode::ConnectionTimeout => Self::ConnectionTimeout,
-            p3_types::ErrorCode::ConnectionReadTimeout => Self::ConnectionReadTimeout,
-            p3_types::ErrorCode::ConnectionWriteTimeout => Self::ConnectionWriteTimeout,
-            p3_types::ErrorCode::ConnectionLimitReached => Self::ConnectionLimitReached,
-            p3_types::ErrorCode::TlsProtocolError => Self::TlsProtocolError,
-            p3_types::ErrorCode::TlsCertificateError => Self::TlsCertificateError,
-            p3_types::ErrorCode::TlsAlertReceived(payload) => {
-                Self::TlsAlertReceived(p2_types::TlsAlertReceivedPayload {
-                    alert_id: payload.alert_id,
-                    alert_message: payload.alert_message,
-                })
-            }
-            p3_types::ErrorCode::HttpRequestDenied => Self::HttpRequestDenied,
-            p3_types::ErrorCode::HttpRequestLengthRequired => Self::HttpRequestLengthRequired,
-            p3_types::ErrorCode::HttpRequestBodySize(payload) => Self::HttpRequestBodySize(payload),
-            p3_types::ErrorCode::HttpRequestMethodInvalid => Self::HttpRequestMethodInvalid,
-            p3_types::ErrorCode::HttpRequestUriInvalid => Self::HttpRequestUriInvalid,
-            p3_types::ErrorCode::HttpRequestUriTooLong => Self::HttpRequestUriTooLong,
-            p3_types::ErrorCode::HttpRequestHeaderSectionSize(payload) => {
-                Self::HttpRequestHeaderSectionSize(payload)
-            }
-            p3_types::ErrorCode::HttpRequestHeaderSize(payload) => {
-                Self::HttpRequestHeaderSize(payload.map(|payload| p2_types::FieldSizePayload {
-                    field_name: payload.field_name,
-                    field_size: payload.field_size,
-                }))
-            }
-            p3_types::ErrorCode::HttpRequestTrailerSectionSize(payload) => {
-                Self::HttpRequestTrailerSectionSize(payload)
-            }
-            p3_types::ErrorCode::HttpRequestTrailerSize(payload) => {
-                Self::HttpRequestTrailerSize(p2_types::FieldSizePayload {
-                    field_name: payload.field_name,
-                    field_size: payload.field_size,
-                })
-            }
-            p3_types::ErrorCode::HttpResponseIncomplete => Self::HttpResponseIncomplete,
-            p3_types::ErrorCode::HttpResponseHeaderSectionSize(payload) => {
-                Self::HttpResponseHeaderSectionSize(payload)
-            }
-            p3_types::ErrorCode::HttpResponseHeaderSize(payload) => {
-                Self::HttpResponseHeaderSize(p2_types::FieldSizePayload {
-                    field_name: payload.field_name,
-                    field_size: payload.field_size,
-                })
-            }
-            p3_types::ErrorCode::HttpResponseBodySize(payload) => {
-                Self::HttpResponseBodySize(payload)
-            }
-            p3_types::ErrorCode::HttpResponseTrailerSectionSize(payload) => {
-                Self::HttpResponseTrailerSectionSize(payload)
-            }
-            p3_types::ErrorCode::HttpResponseTrailerSize(payload) => {
-                Self::HttpResponseTrailerSize(p2_types::FieldSizePayload {
-                    field_name: payload.field_name,
-                    field_size: payload.field_size,
-                })
-            }
-            p3_types::ErrorCode::HttpResponseTransferCoding(payload) => {
-                Self::HttpResponseTransferCoding(payload)
-            }
-            p3_types::ErrorCode::HttpResponseContentCoding(payload) => {
-                Self::HttpResponseContentCoding(payload)
-            }
-            p3_types::ErrorCode::HttpResponseTimeout => Self::HttpResponseTimeout,
-            p3_types::ErrorCode::HttpUpgradeFailed => Self::HttpUpgradeFailed,
-            p3_types::ErrorCode::HttpProtocolError => Self::HttpProtocolError,
-            p3_types::ErrorCode::LoopDetected => Self::LoopDetected,
-            p3_types::ErrorCode::ConfigurationError => Self::ConfigurationError,
-            p3_types::ErrorCode::InternalError(payload) => Self::InternalError(payload),
-        }
-    }
-}
-
-/// Represents either a p2 or p3 `WasiHttpCtxView` getter.
-pub enum ViewFn<T> {
-    /// A p2 getter.
-    #[cfg(feature = "p2")]
-    P2(fn(&mut T) -> crate::p2::WasiHttpCtxView),
-    /// A p3 getter.
-    #[cfg(feature = "p3")]
-    P3(fn(&mut T) -> p3::WasiHttpCtxView),
-}
-
-impl<T> Clone for ViewFn<T> {
-    fn clone(&self) -> Self {
-        match self {
-            #[cfg(feature = "p2")]
-            &Self::P2(view) => Self::P2(view),
-            #[cfg(feature = "p3")]
-            &Self::P3(view) => Self::P3(view),
-        }
-    }
-}
-
-impl<T> Copy for ViewFn<T> {}
-
 /// A Request to be handled using `ProxyHandler::handle`.
-pub type Request = http::Request<UnsyncBoxBody<Bytes, ErrorCode>>;
+pub type Request = http::Request<WasiBody>;
 
 /// A Response returned by `ProxyHandler::handle`.
-pub type Response = http::Response<UnsyncBoxBody<Bytes, wasmtime::Error>>;
+pub type Response = http::Response<WasiBody>;
 
 /// Represents either a `wasi:http/incoming-handler@0.2.x` or
 /// `wasi:http/handler@0.3.x` pre-instance.
@@ -326,10 +78,18 @@ pub enum Proxy {
     P3(p3::bindings::Service),
 }
 
+const QUEUE_CAPACITY: usize = 32;
+
 /// Async MPMC channel where each item is delivered to at most one consumer.
+///
+/// The size of the internal queue is bounded to avoid high memory consumption
+/// situations, and this is managed with a tokio Semaphore at this time. Each
+/// item in the `queue` below carries its own permit which is restored to the
+/// semaphore upon drop.
 struct Queue<T> {
-    queue: Mutex<VecDeque<T>>,
+    queue: Mutex<VecDeque<(T, OwnedSemaphorePermit)>>,
     notify_push: Notify,
+    capacity: Arc<Semaphore>,
 }
 
 impl<T> Default for Queue<T> {
@@ -337,6 +97,7 @@ impl<T> Default for Queue<T> {
         Self {
             queue: Default::default(),
             notify_push: Default::default(),
+            capacity: Arc::new(Semaphore::new(QUEUE_CAPACITY)),
         }
     }
 }
@@ -347,7 +108,8 @@ impl<T> Queue<T> {
     }
 
     fn try_pop(&self) -> Option<T> {
-        self.queue.lock().unwrap().pop_front()
+        let (item, _permit) = self.queue.lock().unwrap().pop_front()?;
+        Some(item)
     }
 
     async fn pop(&self) -> T {
@@ -420,10 +182,9 @@ pub trait WorkerState: 'static + Send + Sync {
     /// The type of the associated data for [`Store`] belonging to this worker.
     type StoreData: Send;
 
-    /// An opaque unique identifier that hosts can assigned to requests which is
-    /// threaded from [`ProxyHandler::handle`] into
-    /// [`WorkerState::on_request_start`]
-    type RequestId: Send + Sync;
+    /// Opaque data that hosts can attach to requests which is threaded from
+    /// [`ProxyHandler::handle`] into [`WorkerState::on_request_start`].
+    type RequestData: Send + Sync;
 
     /// Indicate whether the worker should accept another request given the
     /// current number it is already handling concurrently and the total it has
@@ -433,8 +194,9 @@ pub trait WorkerState: 'static + Send + Sync {
     /// Notification that a request has been accepted by the worker.
     ///
     /// This method can be used to record anything within `store`, if necessary.
-    /// The `task` corresponding to the component-model-level async task about
-    /// to be created is additionally passed here.
+    /// If the `task-group-hook` feature is enabled, the task group
+    /// corresponding to the component-model-level async task about to be
+    /// created is additionally passed here.
     ///
     /// If the future returned by this function resolves before the guest has
     /// produced a response, the request will be considered "expired" and the
@@ -465,8 +227,8 @@ pub trait WorkerState: 'static + Send + Sync {
     fn on_request_start(
         &self,
         store: StoreContextMut<'_, Self::StoreData>,
-        id: Self::RequestId,
-        task: GuestTaskId,
+        data: Self::RequestData,
+        task_group: TaskGroupId,
     ) -> Pin<Box<dyn Future<Output = ()> + 'static + Send + Sync>>;
 
     /// Dispose of the store belonging to the now-exited worker.
@@ -478,6 +240,12 @@ pub trait WorkerState: 'static + Send + Sync {
     /// If the store is being dropped due to an error (e.g. a guest trap or a
     /// host panic) `result` will be `Err(_)`; otherwise it will be `Ok(())`.
     fn drop(&self, store: Store<Self::StoreData>, result: Result<(), wasmtime::Error>);
+
+    /// Poll the specified future representing the event loop for the store to
+    /// which the worker belongs.
+    fn poll<T>(&self, future: Pin<&mut impl Future<Output = T>>, cx: &mut Context) -> Poll<T> {
+        future.poll(cx)
+    }
 }
 
 /// Represents the combination of a store and instance with which to handle
@@ -488,7 +256,7 @@ pub struct Instance<T: 'static, E: WorkerExpiration, S: WorkerState> {
     /// The instance to use to handle requests.
     pub proxy: Proxy,
     /// `WasiHttpCtxView` getter function.
-    pub view: ViewFn<T>,
+    pub view: fn(&mut T) -> WasiHttpCtxView<'_>,
     /// See [`WorkerExpiration`].
     pub expiration: E,
     /// See [`WorkerState`].
@@ -568,7 +336,7 @@ impl StartTimes {
 }
 
 type WorkerRequest<S> = (
-    <<S as HandlerState>::WorkerState as WorkerState>::RequestId,
+    <<S as HandlerState>::WorkerState as WorkerState>::RequestData,
     Request,
     oneshot::Sender<Result<Response, wasmtime::Error>>,
 );
@@ -625,9 +393,9 @@ where
 
             Err(error) => {
                 let error = Arc::new(error);
-                if let Some((request_id, request, tx)) = request {
+                if let Some((request_data, request, tx)) = request {
                     _ = tx.send(Err(InstantiationError {
-                        request_id,
+                        request_data,
                         request: Mutex::new(request),
                         error,
                     }
@@ -636,7 +404,7 @@ where
                     // In this case, the worker was spawned to handle any queued
                     // requests.  Since we can't handle those requests, we send
                     // them all an instantiation error.
-                    for (request_id, request, tx) in mem::take(
+                    for ((request_data, request, tx), _permit) in mem::take(
                         self.handler
                             .0
                             .request_queue
@@ -646,7 +414,7 @@ where
                             .deref_mut(),
                     ) {
                         _ = tx.send(Err(InstantiationError {
-                            request_id,
+                            request_data,
                             request: Mutex::new(request),
                             error: error.clone(),
                         }
@@ -661,7 +429,7 @@ where
         mut self,
         store: Store<S::StoreData>,
         proxy: Proxy,
-        view: ViewFn<S::StoreData>,
+        view: fn(&mut S::StoreData) -> WasiHttpCtxView<'_>,
         expiration: S::WorkerExpiration,
         state: S::WorkerState,
         request: Option<WorkerRequest<S>>,
@@ -727,7 +495,7 @@ where
             let mut futures = FuturesUnordered::new();
             let mut start_times = StartTimes::default();
 
-            let accept_request = |(request_id, request, tx): WorkerRequest<S>,
+            let accept_request = |(request_data, request, tx): WorkerRequest<S>,
                                   futures: &mut FuturesUnordered<_>,
                                   start_times: &mut StartTimes,
                                   reuse_count: &mut usize| {
@@ -756,8 +524,8 @@ where
                             // eventually exit the worker.
                             let expiration = dropper.state.on_request_start(
                                 store.as_context_mut(),
-                                request_id,
-                                prepared.task(),
+                                request_data,
+                                prepared.group(),
                             );
                             Ok((prepared, expiration))
                         }
@@ -786,13 +554,13 @@ where
             // `poll_fn` closure.
             let mut futures = pin!(futures);
             let handler = self.handler.clone();
-            let mut incoming_requests = pin!(futures::stream::unfold(
-                &handler.0.request_queue,
-                |queue| async move {
+            let new_incoming_requests = || {
+                futures::stream::unfold(&handler.0.request_queue, |queue| async move {
                     let pair = queue.pop().await;
                     Some((pair, queue))
-                }
-            ));
+                })
+            };
+            let mut incoming_requests = pin!(new_incoming_requests());
             let func = match proxy {
                 #[cfg(feature = "p3")]
                 Proxy::P3(guest) => *guest.wasi_http_handler().func_handle().func(),
@@ -878,11 +646,17 @@ where
                     // deduction above, then try to accept a new task. If that's
                     // successful then push it into `futures` and turn this loop
                     // again to see where we're at next time around.
-                    if self.available
-                        && let Poll::Ready(Some(req)) = incoming_requests.as_mut().poll_next(cx)
-                    {
-                        accept_request(req, &mut futures, &mut start_times, &mut reuse_count);
-                        continue;
+                    //
+                    // Otherwise though make sure that we cancel any pending
+                    // attempt to get a new request because were we to receive
+                    // it we'd not be ready to actually process it.
+                    if self.available {
+                        if let Poll::Ready(Some(req)) = incoming_requests.as_mut().poll_next(cx) {
+                            accept_request(req, &mut futures, &mut start_times, &mut reuse_count);
+                            continue;
+                        }
+                    } else {
+                        incoming_requests.set(new_incoming_requests());
                     }
 
                     // If, at this point, we still have some requests that are
@@ -944,7 +718,7 @@ where
             );
 
             future::poll_fn(|cx| {
-                let poll = future.as_mut().poll(cx);
+                let poll = dropper.state.poll(future.as_mut(), cx);
                 if poll.is_pending() {
                     // If the future returns `Pending`, that's either because it's
                     // idle (in which case it can definitely accept a new request) or
@@ -979,7 +753,7 @@ where
                     // before, poll the future one more time so it can ask for
                     // another request if appropriate.
                     if !accept_concurrent.swap(true, Relaxed) {
-                        return future.as_mut().poll(cx);
+                        return dropper.state.poll(future.as_mut(), cx);
                     }
                 }
 
@@ -1021,8 +795,8 @@ impl<S: HandlerState> Clone for ProxyHandler<S> {
 /// existing instances to be dropped and/or freeing memory used by caches,
 /// etc.).  Otherwise, it will probably need to return an HTTP 500 error.
 pub struct InstantiationError<T> {
-    /// The ID of the request which was originally configured,
-    pub request_id: T,
+    /// The host data originally passed with the request.
+    pub request_data: T,
     /// The original request passed to `ProxyHandler::handle`.
     ///
     /// This is wrapped in a `Mutex` to satisfy the `Send + Sync` bounds
@@ -1110,6 +884,9 @@ where
     /// - [`ExpirationError`] if the request expired before it produced a
     /// response.  See [`WorkerState::on_request_start`] for details.
     ///
+    /// - [`ErrorResponse`](crate::ErrorResponse) if the request could not be
+    /// converted into a guest request.
+    ///
     /// - [`TrapOrPanicError`] if the worker responsible for handling the
     /// request trapped or panicked before it produced a response.  This may be
     /// used when a trap occurs but cannot be traced to a specific request,
@@ -1134,11 +911,16 @@ where
     /// to limit the number of concurrent requests that are being processed.
     pub async fn handle(
         &self,
-        id: <S::WorkerState as WorkerState>::RequestId,
+        data: <S::WorkerState as WorkerState>::RequestData,
         request: Request,
     ) -> Result<Response, wasmtime::Error> {
+        // Reject an invalid request target before queuing the request to avoid
+        // going too much further. This is then redone once it hits a worker,
+        // but it's a pretty minor amount of work.
+        get_request_target(&request)?;
+
         let (tx, rx) = oneshot::channel();
-        let req = (id, request, tx);
+        let req = (data, request, tx);
         if self.0.worker_count.load(Relaxed) == 0 {
             // There are no available workers; skip the queue and pass
             // the request directly to the worker, which improves
@@ -1146,8 +928,15 @@ where
             // about 15%.
             self.start_worker(Some(req));
         } else {
+            let permit = self
+                .0
+                .request_queue
+                .capacity
+                .clone()
+                .acquire_owned()
+                .await?;
             let mut queue = self.0.request_queue.queue.lock().unwrap();
-            queue.push_back(req);
+            queue.push_back((req, permit));
 
             // Start a new worker to handle the request if the last worker just
             // went unavailable.  See also `Worker::set_available` for what
@@ -1168,7 +957,7 @@ where
             // instantiation error, we'll give the request back to the caller in
             // an `Err(_)`, allowing the application to decide what to do next.
             if self.0.worker_count.load(Relaxed) == 0 {
-                let req = queue.pop_back().unwrap();
+                let (req, _permit) = queue.pop_back().unwrap();
                 drop(queue);
                 self.start_worker(Some(req));
             } else {
@@ -1197,7 +986,7 @@ where
 }
 
 /// Representation of a "prepared" call for a guest, used to extract the
-/// `GuestTaskId` before actually executing any handlers.
+/// `TaskGroupId` before actually executing any handlers.
 ///
 /// Right now this is a bit gross since it has to type out a bunch of types by
 /// hand.
@@ -1226,9 +1015,83 @@ pub enum Prepared<'a, T: 'static> {
             (Result<Resource<p3_types::Response>, p3_types::ErrorCode>,),
         >,
         tx: oneshot::Sender<Result<Response, wasmtime::Error>>,
-        request_io_result: Pin<Box<dyn Future<Output = Result<(), p3_types::ErrorCode>> + Send>>,
-        view: fn(&mut T) -> p3::WasiHttpCtxView,
+        request_io_result: Pin<Box<dyn Future<Output = Result<(), crate::Error>> + Send>>,
+        view: fn(&mut T) -> crate::WasiHttpCtxView,
     },
+}
+
+/// A request authority is `uri-host [ ":" port ]`, without userinfo
+/// (RFC 3986 section 3.2, RFC 9110 section 7.2).
+fn validate_authority(authority: &http::uri::Authority) -> Result<()> {
+    if authority.as_str().contains('@') {
+        return Err(bad_request("HTTP request has an invalid authority"));
+    }
+    let host = authority.host();
+    if host.is_empty() {
+        return Err(bad_request("HTTP request has an invalid authority"));
+    }
+    // `Authority` stores the port as a string; a non-numeric or empty port
+    // parses as an authority with no port, so check the suffix directly.
+    let rest = &authority.as_str()[host.len()..];
+    if !rest.is_empty() && (!rest.starts_with(':') || rest[1..].parse::<u16>().is_err()) {
+        return Err(bad_request("HTTP request has an invalid authority"));
+    }
+    Ok(())
+}
+
+/// Determine the authority of the incoming request's target, validating `Host`
+/// (RFC 9112 section 3.2) and its relation to `:authority` (RFC 9113 section 8.3.1).
+fn get_request_target(request: &Request) -> Result<http::uri::Authority> {
+    use http::header::HOST;
+
+    let mut hosts = request.headers().get_all(HOST).iter();
+    let host = hosts.next();
+    if hosts.next().is_some() {
+        return Err(bad_request("HTTP request has multiple Host header fields"));
+    }
+    let host = match host {
+        Some(host) => {
+            let host = host
+                .to_str()
+                .map_err(|_| bad_request("HTTP request has a non-ASCII Host header value"))?;
+            let host = host
+                .parse::<http::uri::Authority>()
+                .map_err(|_| bad_request("HTTP request has an invalid Host header value"))?;
+            validate_authority(&host)?;
+            Some(host)
+        }
+        None => None,
+    };
+    let authority = request.uri().authority().cloned();
+    if let Some(authority) = &authority {
+        validate_authority(authority)?;
+    }
+    match (authority, host) {
+        (Some(authority), Some(host)) => {
+            // When both are present HTTP/2 requires them to agree; HTTP/1.1
+            // absolute-form instead ignores `Host` (RFC 9112 section 3.2.2).
+            if request.version() == http::Version::HTTP_2
+                && !authority.as_str().eq_ignore_ascii_case(host.as_str())
+            {
+                return Err(bad_request("HTTP request has an invalid Host header value"));
+            }
+            Ok(authority)
+        }
+        (Some(authority), None) => {
+            // HTTP/1.1 requires `Host` even for absolute-form; HTTP/2 does not.
+            if request.version() == http::Version::HTTP_2 {
+                Ok(authority)
+            } else {
+                Err(bad_request("HTTP request is missing a Host header field"))
+            }
+        }
+        (None, Some(host)) => Ok(host),
+        (None, None) => Err(bad_request("HTTP request is missing a Host header field")),
+    }
+}
+
+fn bad_request(message: &'static str) -> wasmtime::Error {
+    wasmtime::Error::msg(message).context(crate::ErrorResponse::new(http::StatusCode::BAD_REQUEST))
 }
 
 impl<'a, T: Send> Prepared<'a, T> {
@@ -1237,16 +1100,47 @@ impl<'a, T: Send> Prepared<'a, T> {
         mut store: StoreContextMut<'_, T>,
         proxy: &'a Proxy,
         request: Request,
-        view: ViewFn<T>,
+        view: fn(&mut T) -> WasiHttpCtxView<'_>,
         tx: oneshot::Sender<Result<Response, wasmtime::Error>>,
     ) -> Result<Prepared<'a, T>> {
-        match (proxy, view) {
+        match proxy {
             #[cfg(feature = "p3")]
-            (Proxy::P3(guest), ViewFn::P3(view)) => {
-                let (request, body) = request.into_parts();
-                let body = body.map_err(p3_types::ErrorCode::from);
-                let request = http::Request::from_parts(request, body);
-                let (request, request_io_result) = p3::Request::from_http(request);
+            Proxy::P3(guest) => {
+                let authority = match get_request_target(&request) {
+                    Ok(authority) => authority,
+                    Err(e) => {
+                        // The request never reached the guest, so report the
+                        // failure through `tx` like the p2 path does.
+                        _ = tx.send(Err(e));
+                        wasmtime::bail!(
+                            "request was rejected before it could be turned into a guest request"
+                        );
+                    }
+                };
+
+                let (parts, body) = request.into_parts();
+                let http::request::Parts {
+                    method,
+                    uri,
+                    headers: request_headers,
+                    extensions,
+                    ..
+                } = parts;
+                let http::uri::Parts { path_and_query, .. } = uri.into_parts();
+                let hooks = view(store.data_mut()).hooks;
+                let headers = crate::FieldMap::new_immutable(hooks, request_headers);
+                // `serve` speaks plaintext HTTP, so that is the scheme of every
+                // request, whatever scheme its request target names (as in p2).
+                let (mut request, request_io_result) = p3::Request::new(
+                    method,
+                    Some(http::uri::Scheme::HTTP),
+                    Some(authority),
+                    path_and_query,
+                    headers,
+                    None,
+                    body,
+                );
+                request.extensions = extensions;
                 let request = view(store.data_mut()).table.push(request)?;
 
                 Ok(Prepared::P3 {
@@ -1261,29 +1155,44 @@ impl<'a, T: Send> Prepared<'a, T> {
                 })
             }
             #[cfg(feature = "p2")]
-            (Proxy::P2(guest), ViewFn::P2(view)) => {
+            Proxy::P2(guest) => {
+                // The p2 path builds its own copy of the request, so only the
+                // request-target checks of the helper are used here.
+                if let Err(e) = get_request_target(&request) {
+                    _ = tx.send(Err(e));
+                    wasmtime::bail!(
+                        "request was rejected before it could be turned into a guest request"
+                    );
+                }
+
                 // Here we wrap the sender in an `Arc<Mutex<Option<_>>>`, with one
                 // clone used in the `response-outparam` and the other used to send
                 // an error if the request expires or the handler returns without
                 // producing a response.
                 let tx = Arc::new(Mutex::new(Some(tx)));
 
-                let request =
-                    view(store.data_mut()).new_incoming_request(p2_types::Scheme::Http, request)?;
+                let request = match view(store.data_mut())
+                    .new_incoming_request(p2_types::Scheme::Http, request)
+                {
+                    Ok(request) => request,
+                    Err(e) => {
+                        // The request never reached the guest, so there is no
+                        // `response-outparam` to report the failure with, and
+                        // `tx` would otherwise be dropped along with the error.
+                        if let Some(tx) = tx.lock().unwrap().take() {
+                            _ = tx.send(Err(e));
+                        }
+                        wasmtime::bail!(
+                            "request was rejected before it could be turned into a guest request"
+                        );
+                    }
+                };
 
                 let out = view(store.data_mut()).new_response_outparam_from_callback({
                     let tx = tx.clone();
                     move |value| {
                         if let Some(tx) = tx.lock().unwrap().take() {
-                            _ = tx.send(
-                                value
-                                    .map(|v| {
-                                        v.map(move |body| {
-                                            body.map_err(wasmtime::Error::from).boxed_unsync()
-                                        })
-                                    })
-                                    .map_err(wasmtime::Error::from),
-                            );
+                            _ = tx.send(value.map_err(|e| e.into()));
                         }
                     }
                 })?;
@@ -1297,17 +1206,15 @@ impl<'a, T: Send> Prepared<'a, T> {
                         .start_call_concurrent(store, (request, out))?,
                 })
             }
-            #[cfg(all(feature = "p2", feature = "p3"))]
-            _ => unreachable!(),
         }
     }
 
-    fn task(&self) -> GuestTaskId {
+    fn group(&self) -> TaskGroupId {
         match self {
             #[cfg(feature = "p3")]
-            Prepared::P3 { call, .. } => call.task(),
+            Prepared::P3 { call, .. } => call.group(),
             #[cfg(feature = "p2")]
-            Prepared::P2 { call, .. } => call.task(),
+            Prepared::P2 { call, .. } => call.group(),
         }
     }
 
@@ -1328,27 +1235,19 @@ impl<'a, T: Send> Prepared<'a, T> {
                 request_io_result,
                 view,
             } => {
-                let handle =
-                    pin!(async move {
-                        let response = guest
-                            .wasi_http_handler()
-                            .func_handle()
-                            .finish_call_concurrent(accessor, call)
-                            .await?
-                            .0?;
+                let handle = pin!(async move {
+                    let response = guest
+                        .wasi_http_handler()
+                        .func_handle()
+                        .finish_call_concurrent(accessor, call)
+                        .await?
+                        .0?;
 
-                        let response = accessor.with(|mut store| {
-                            let response = view(store.get()).table.delete(response)?;
-                            Ok::<_, wasmtime::Error>(response.into_http_with_getter(
-                                &mut store,
-                                request_io_result,
-                                view,
-                            )?)
-                        })?;
-
-                        Ok(response
-                            .map(move |body| body.map_err(wasmtime::Error::from).boxed_unsync()))
-                    });
+                    accessor.with(|mut store| {
+                        let response = view(store.get()).table.delete(response)?;
+                        response.into_http_with_getter(&mut store, request_io_result, view)
+                    })
+                });
 
                 // TODO: We should also use `oneshot::Sender::poll_close` to be
                 // notified when the receiver is dropped, in which case we should

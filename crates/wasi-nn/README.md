@@ -1,25 +1,35 @@
 # wasmtime-wasi-nn
 
-The experimental [wasi-nn](https://github.com/WebAssembly/wasi-nn) API
-lets Wasm programs run inference through a host backend. Check the
-[crate features](Cargo.toml) for OpenVINO, WinML, ONNX and PyTorch support.
-Availability depends on the platform and installed libraries.
+This crate enables support for the [wasi-nn] API in Wasmtime. Currently it
+contains an implementation of [wasi-nn] using OpenVINO™ but in the future it
+could support multiple machine learning backends. Since the [wasi-nn] API is
+expected to be an optional feature of WASI, this crate is currently separate
+from the [wasi-common] crate. This crate is experimental and its API,
+functionality, and location could quickly change.
+
+[examples]: examples
+[openvino]: https://crates.io/crates/openvino
+[wasi-nn]: https://github.com/WebAssembly/wasi-nn
+[wasi-common]: ../wasi-common
+[bindings]: https://crates.io/crates/wasi-nn
 
 ### Use
 
-Select the ABI that matches the guest. Both expose a `WasiNnCtx::new`
-constructor that takes backends and a graph registry. The crate's
-[`preload` helper](src/lib.rs) builds that pair from named graph directories.
+Use the Wasmtime APIs to instantiate a Wasm module and link in the `wasi-nn`
+implementation as follows:
 
-- For a core module, use [the WITX bindings](src/witx.rs) and
-  `wasmtime_wasi_nn::witx::add_to_linker`.
-- For a component, use [the WIT bindings](src/wit.rs) and
-  `wasmtime_wasi_nn::wit::add_to_linker`. The host view pairs a mutable
-  resource table with the context.
+```rust
+let wasi_nn = WasiNnCtx::new()?;
+wasmtime_wasi_nn::witx::add_to_linker(...);
+```
 
-[examples]: examples
-[wasi-nn]: https://github.com/WebAssembly/wasi-nn
-[bindings]: https://crates.io/crates/wasi-nn
+### Build
+
+```console
+cargo build
+```
+
+To use the WIT-based ABI, compile with `--features component-model` and use `wasmtime_wasi_nn::wit::add_to_linker`.
 
 ### Example
 

@@ -2,7 +2,7 @@
 
 use wasmtime::Result;
 use wasmtime::component::*;
-use wasmtime::{Config, Engine, Store, Trap};
+use wasmtime::{Config, Engine, Store, StoreContextMut, Trap};
 
 #[test]
 fn host_resource_types() -> Result<()> {
@@ -215,41 +215,6 @@ fn resource_any() -> Result<()> {
 }
 
 #[test]
-fn mismatch_intrinsics() -> Result<()> {
-    let engine = super::engine();
-    let c = Component::new(
-        &engine,
-        r#"
-            (component
-                (type $t' (resource (rep i32)))
-                (type $u' (resource (rep i32)))
-
-                (export $t "t" (type $t'))
-                (export $u "u" (type $u'))
-
-                ;; note the mismatch where this is an intrinsic for `u` but
-                ;; we're typing it as `t`
-                (core func $t_ctor (canon resource.new $u))
-
-                (func (export "ctor") (param "x" u32) (result (own $t))
-                    (canon lift (core func $t_ctor)))
-            )
-        "#,
-    )?;
-
-    let mut store = Store::new(&engine, ());
-    let i = Linker::new(&engine).instantiate(&mut store, &c)?;
-    let ctor = i.get_typed_func::<(u32,), (ResourceAny,)>(&mut store, "ctor")?;
-    assert_eq!(
-        ctor.call(&mut store, (100,)).unwrap_err().to_string(),
-        "handle index 1 used with the wrong type, expected guest-defined \
-         resource but found a different guest-defined resource",
-    );
-
-    Ok(())
-}
-
-#[test]
 fn mismatch_resource_types() -> Result<()> {
     let engine = super::engine();
     let c = Component::new(
@@ -283,59 +248,6 @@ fn mismatch_resource_types() -> Result<()> {
         dtor.call(&mut store, (t,)).unwrap_err().to_string(),
         "mismatched resource types"
     );
-
-    Ok(())
-}
-
-#[test]
-fn drop_in_different_places() -> Result<()> {
-    let engine = super::engine();
-    let c = Component::new(
-        &engine,
-        r#"
-            (component
-                (type $t' (resource (rep i32)))
-
-                (export $t "t" (type $t'))
-
-                (core func $ctor (canon resource.new $t))
-                (func (export "ctor") (param "x" u32) (result (own $t))
-                    (canon lift (core func $ctor)))
-
-                (core func $dtor (canon resource.drop $t))
-                (func (export "dtor1") (param "x" (own $t))
-                    (canon lift (core func $dtor)))
-
-                (component $c
-                    (import "t" (type $t (sub resource)))
-                    (core func $dtor (canon resource.drop $t))
-                    (func (export "dtor") (param "x" (own $t))
-                        (canon lift (core func $dtor)))
-                )
-                (instance $i1 (instantiate $c (with "t" (type $t))))
-                (instance $i2 (instantiate $c (with "t" (type $t))))
-
-                (export "dtor2" (func $i1 "dtor"))
-                (export "dtor3" (func $i2 "dtor"))
-            )
-        "#,
-    )?;
-
-    let mut store = Store::new(&engine, ());
-    let i = Linker::new(&engine).instantiate(&mut store, &c)?;
-    let ctor = i.get_typed_func::<(u32,), (ResourceAny,)>(&mut store, "ctor")?;
-    let dtor1 = i.get_typed_func::<(ResourceAny,), ()>(&mut store, "dtor1")?;
-    let dtor2 = i.get_typed_func::<(ResourceAny,), ()>(&mut store, "dtor2")?;
-    let dtor3 = i.get_typed_func::<(ResourceAny,), ()>(&mut store, "dtor3")?;
-
-    let (t,) = ctor.call(&mut store, (100,))?;
-    dtor1.call(&mut store, (t,))?;
-
-    let (t,) = ctor.call(&mut store, (200,))?;
-    dtor2.call(&mut store, (t,))?;
-
-    let (t,) = ctor.call(&mut store, (300,))?;
-    dtor3.call(&mut store, (t,))?;
 
     Ok(())
 }
@@ -437,7 +349,7 @@ fn manually_destroy() -> Result<()> {
                   (func (export "pass") (param i32) (result i32) local.get 0)
                 )
                 (core instance $i (instantiate $m))
-                (type $t2' (resource (rep i32) (dtor (func $i "dtor"))))
+                (type $t2' (resource (rep i32) (dtor (core func $i "dtor"))))
                 (export $t2 "t2" (type $t2'))
                 (core func $ctor (canon resource.new $t2))
                 (func (export "[constructor]t2") (param "rep" u32) (result (own $t2))
@@ -677,7 +589,7 @@ fn dynamic_val() -> Result<()> {
 }
 
 #[test]
-fn cannot_reenter_during_import() -> Result<()> {
+fn reenter_during_import() -> Result<()> {
     let engine = super::engine();
     let c = Component::new(
         &engine,
@@ -690,7 +602,7 @@ fn cannot_reenter_during_import() -> Result<()> {
                 (core module $m
                     (import "" "f" (func $f))
                     (func (export "call") call $f)
-                    (func (export "dtor") (param i32) unreachable)
+                    (func (export "dtor") (param i32))
                 )
 
                 (core instance $i (instantiate $m
@@ -699,7 +611,7 @@ fn cannot_reenter_during_import() -> Result<()> {
                     ))
                 ))
 
-                (type $t2' (resource (rep i32) (dtor (func $i "dtor"))))
+                (type $t2' (resource (rep i32) (dtor (core func $i "dtor"))))
                 (export $t2 "t" (type $t2'))
                 (core func $ctor (canon resource.new $t2))
                 (func (export "ctor") (param "x" u32) (result (own $t2))
@@ -714,12 +626,7 @@ fn cannot_reenter_during_import() -> Result<()> {
     let mut linker = Linker::new(&engine);
     linker.root().func_wrap("f", |mut cx, ()| {
         let data: &mut Option<ResourceAny> = cx.data_mut();
-        let err = data.take().unwrap().resource_drop(cx).unwrap_err();
-        assert_eq!(
-            err.downcast_ref(),
-            Some(&Trap::CannotEnterComponent),
-            "bad error: {err:?}"
-        );
+        data.take().unwrap().resource_drop(cx)?;
         Ok(())
     })?;
     let i = linker.instantiate(&mut store, &c)?;
@@ -731,105 +638,6 @@ fn cannot_reenter_during_import() -> Result<()> {
     *store.data_mut() = Some(resource);
     call.call(&mut store, ())?;
 
-    Ok(())
-}
-
-#[test]
-fn active_borrows_at_end_of_call() -> Result<()> {
-    let engine = super::engine();
-    let c = Component::new(
-        &engine,
-        r#"
-            (component
-                (import "t" (type $t (sub resource)))
-
-                (core module $m
-                    (func (export "f") (param i32))
-                )
-                (core instance $i (instantiate $m))
-
-                (func (export "f") (param "x" (borrow $t))
-                    (canon lift (core func $i "f")))
-            )
-        "#,
-    )?;
-
-    struct MyType;
-
-    let mut store = Store::new(&engine, ());
-    let mut linker = Linker::new(&engine);
-    linker
-        .root()
-        .resource("t", ResourceType::host::<MyType>(), |_, _| Ok(()))?;
-    let i = linker.instantiate(&mut store, &c)?;
-
-    let f = i.get_typed_func::<(&Resource<MyType>,), ()>(&mut store, "f")?;
-
-    let resource = Resource::new_own(1);
-    let err = f.call(&mut store, (&resource,)).unwrap_err();
-    assert_eq!(
-        err.to_string(),
-        "borrow handles still remain at the end of the call",
-    );
-
-    Ok(())
-}
-
-#[test]
-fn thread_through_borrow() -> Result<()> {
-    let engine = super::engine();
-    let c = Component::new(
-        &engine,
-        r#"
-            (component
-                (import "t" (type $t (sub resource)))
-                (import "f" (func $f (param "x" (borrow $t))))
-
-                (core func $f (canon lower (func $f)))
-                (core func $drop (canon resource.drop $t))
-
-                (core module $m
-                    (import "" "f" (func $f (param i32)))
-                    (import "" "drop" (func $drop (param i32)))
-                    (func (export "f2") (param i32)
-                        (call $f (local.get 0))
-                        (call $f (local.get 0))
-                        (call $drop (local.get 0))
-                    )
-                )
-                (core instance $i (instantiate $m
-                    (with "" (instance
-                        (export "f" (func $f))
-                        (export "drop" (func $drop))
-                    ))
-                ))
-
-                (func (export "f2") (param "x" (borrow $t))
-                    (canon lift (core func $i "f2")))
-            )
-        "#,
-    )?;
-
-    struct MyType;
-
-    let mut store = Store::new(&engine, ());
-    let mut linker = Linker::new(&engine);
-    linker
-        .root()
-        .resource("t", ResourceType::host::<MyType>(), |_, _| Ok(()))?;
-    linker
-        .root()
-        .func_wrap("f", |_cx, (r,): (Resource<MyType>,)| {
-            assert!(!r.owned());
-            assert_eq!(r.rep(), 100);
-            Ok(())
-        })?;
-    let i = linker.instantiate(&mut store, &c)?;
-
-    let f = i.get_typed_func::<(&Resource<MyType>,), ()>(&mut store, "f2")?;
-
-    let resource = Resource::new_own(100);
-    f.call(&mut store, (&resource,))?;
     Ok(())
 }
 
@@ -879,59 +687,6 @@ fn borrows_must_be_dropped_before_lifting() -> Result<()> {
 }
 
 #[test]
-fn cannot_use_borrow_for_own() -> Result<()> {
-    let engine = super::engine();
-    let c = Component::new(
-        &engine,
-        r#"
-            (component
-                (import "t" (type $t (sub resource)))
-                (import "f" (func $f (param "x" (own $t))))
-
-                (core module $m
-                    (import "" "f" (func $f (param i32)))
-                    (func (export "f") (param i32)
-                        local.get 0
-                        call $f
-                    )
-                )
-                (core func $f (canon lower (func $f)))
-                (core instance $i (instantiate $m
-                    (with "" (instance
-                        (export "f" (func $f))
-                    ))
-                ))
-
-                (func (export "f") (param "x" (borrow $t))
-                    (canon lift (core func $i "f")))
-            )
-        "#,
-    )?;
-
-    struct MyType;
-
-    let mut store = Store::new(&engine, ());
-    let mut linker = Linker::new(&engine);
-    linker
-        .root()
-        .resource("t", ResourceType::host::<MyType>(), |_, _| Ok(()))?;
-    linker
-        .root()
-        .func_wrap("f", |_, _: (Resource<MyType>,)| Ok(()))?;
-    let i = linker.instantiate(&mut store, &c)?;
-
-    let f = i.get_typed_func::<(&Resource<MyType>,), ()>(&mut store, "f")?;
-
-    let resource = Resource::new_own(100);
-    let err = f.call(&mut store, (&resource,)).unwrap_err();
-    assert!(
-        format!("{err:?}").contains("cannot lift own resource from a borrow"),
-        "bad error: {err:?}",
-    );
-    Ok(())
-}
-
-#[test]
 fn can_use_own_for_borrow() -> Result<()> {
     let engine = super::engine();
     let c = Component::new(
@@ -947,6 +702,7 @@ fn can_use_own_for_borrow() -> Result<()> {
                     (func (export "f") (param i32)
                         (call $drop (local.get 0))
                     )
+                    (func (export "forget") (param i32))
                 )
                 (core instance $i (instantiate $m
                     (with "" (instance
@@ -955,6 +711,10 @@ fn can_use_own_for_borrow() -> Result<()> {
                 ))
 
                 (func (export "f") (param "x" (borrow $t))
+                    (canon lift (core func $i "f")))
+                (func (export "forget") (param "x" (borrow $t))
+                    (canon lift (core func $i "forget")))
+                (func (export "own") (param "x" (own $t))
                     (canon lift (core func $i "f")))
             )
         "#,
@@ -983,11 +743,39 @@ fn can_use_own_for_borrow() -> Result<()> {
     f.call(&mut store, &[Val::Resource(resource)], &mut [])?;
     resource.resource_drop(&mut store)?;
 
-    // TODO: Enable once https://github.com/bytecodealliance/wasmtime/issues/7793 is fixed
-    //let resource =
-    //    Resource::<MyType>::new_borrow(400).try_into_resource_any(&mut store, &i_pre, ty_idx)?;
-    //f.call(&mut store, &[Val::Resource(resource)], &mut [])?;
-    //resource.resource_drop(&mut store)?;
+    let resource = Resource::<MyType>::new_borrow(400).try_into_resource_any(&mut store)?;
+    assert!(!resource.owned());
+    assert_eq!(resource.ty(), ResourceType::host::<MyType>());
+
+    struct OtherType;
+    assert!(resource.try_into_resource::<OtherType>(&mut store).is_err());
+
+    let typed = resource.try_into_resource::<MyType>(&mut store)?;
+    assert!(!typed.owned());
+    assert_eq!(typed.rep(), 400);
+    let resource = typed.try_into_resource_any(&mut store)?;
+    f.call(&mut store, &[Val::Resource(resource)], &mut [])?;
+    resource.resource_drop(&mut store)?;
+
+    let mut own_store = Store::new(&engine, ());
+    let own_instance = i_pre.instantiate(&mut own_store)?;
+    let own = own_instance.get_func(&mut own_store, "own").unwrap();
+    let err = own
+        .call(&mut own_store, &[Val::Resource(resource)], &mut [])
+        .unwrap_err();
+    assert!(
+        format!("{err:?}").contains("cannot lower a `borrow` resource into an `own`"),
+        "bad error: {err:?}",
+    );
+
+    let forget = i.get_func(&mut store, "forget").unwrap();
+    let err = forget
+        .call(&mut store, &[Val::Resource(resource)], &mut [])
+        .unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "borrow handles still remain at the end of the call"
+    );
 
     Ok(())
 }
@@ -1351,79 +1139,6 @@ fn pass_host_borrow_to_guest() -> Result<()> {
     Ok(())
 }
 
-#[tokio::test]
-async fn drop_on_owned_resource() -> Result<()> {
-    let mut config = wasmtime::Config::new();
-    config.wasm_component_model_async(true);
-    let engine = &wasmtime::Engine::new(&config)?;
-    let c = Component::new(
-        &engine,
-        r#"
-            (component
-                (import "t" (type $t (sub resource)))
-                (import "[constructor]t" (func $ctor (result (own $t))))
-                (import "[method]t.foo" (func $foo async (param "self" (borrow $t))))
-
-                (core func $ctor (canon lower (func $ctor)))
-                (core func $drop (canon resource.drop $t))
-                (core func $foo (canon lower (func $foo) async))
-
-                (core module $m
-                    (import "" "ctor" (func $ctor (result i32)))
-                    (import "" "foo" (func $foo (param i32) (result i32)))
-                    (import "" "drop" (func $drop (param i32)))
-
-                    (func (export "f")
-                        (local $r i32)
-                        (local $status i32)
-                        (local.set $r (call $ctor))
-                        (local.set $status (call $foo (local.get $r)))
-                        (if (i32.ne (i32.const 1 (; STARTED ;)) (i32.and (local.get $status) (i32.const 0xf)))
-                           (then unreachable))
-                        (call $drop (local.get $r))
-                        (unreachable)
-                    )
-                )
-                (core instance $i (instantiate $m
-                    (with "" (instance
-                        (export "ctor" (func $ctor))
-                        (export "foo" (func $foo))
-                        (export "drop" (func $drop))
-                    ))
-                ))
-                (func (export "f") async (canon lift (core func $i "f")))
-            )
-        "#,
-    )?;
-
-    struct MyType;
-
-    let mut store = Store::new(&engine, ());
-    let mut linker = Linker::new(&engine);
-    linker
-        .root()
-        .resource("t", ResourceType::host::<MyType>(), |_, _| Ok(()))?;
-    linker.root().func_wrap("[constructor]t", |_, ()| {
-        Ok((Resource::<MyType>::new_own(300),))
-    })?;
-    linker
-        .root()
-        .func_wrap_concurrent("[method]t.foo", |_cx, (r,): (Resource<MyType>,)| {
-            assert!(!r.owned());
-            Box::pin(core::future::pending::<Result<()>>())
-        })?;
-    let i = linker.instantiate_async(&mut store, &c).await?;
-    let f = i.get_typed_func::<(), ()>(&mut store, "f")?;
-
-    let err = f.call_async(&mut store, ()).await.unwrap_err();
-    assert!(
-        format!("{err:?}").contains("cannot remove owned resource while borrowed"),
-        "bad error: {err:?}"
-    );
-
-    Ok(())
-}
-
 #[test]
 fn guest_different_host_same() -> Result<()> {
     let engine = super::engine();
@@ -1584,6 +1299,14 @@ fn resource_dynamic() -> Result<()> {
     assert_eq!(r3.rep(), 1);
     assert_eq!(r3.ty(), 2);
 
+    let borrowed = ResourceDynamic::new_borrow(4, 2).try_into_resource_any(&mut store)?;
+    assert!(!borrowed.owned());
+    assert_eq!(borrowed.ty(), ResourceType::host_dynamic(2));
+    let borrowed_again = borrowed.try_into_resource_dynamic(&mut store)?;
+    assert!(!borrowed_again.owned());
+    assert_eq!(borrowed_again.rep(), 4);
+    assert_eq!(borrowed_again.ty(), 2);
+
     let c = Component::new(
         &engine,
         r#"
@@ -1595,6 +1318,8 @@ fn resource_dynamic() -> Result<()> {
                 (core func $u_drop (canon resource.drop $u))
 
                 (func (export "drop-t") (param "x" (own $t))
+                    (canon lift (core func $t_drop)))
+                (func (export "borrow-t") (param "x" (borrow $t))
                     (canon lift (core func $t_drop)))
                 (func (export "drop-u") (param "x" (own $u))
                     (canon lift (core func $u_drop)))
@@ -1611,7 +1336,12 @@ fn resource_dynamic() -> Result<()> {
     let instance = linker.instantiate(&mut store, &c)?;
 
     let drop_t = instance.get_typed_func::<(ResourceDynamic,), ()>(&mut store, "drop-t")?;
+    let borrow_t = instance.get_func(&mut store, "borrow-t").unwrap();
     let drop_u = instance.get_typed_func::<(ResourceDynamic,), ()>(&mut store, "drop-u")?;
+
+    let borrowed = ResourceDynamic::new_borrow(5, 2).try_into_resource_any(&mut store)?;
+    borrow_t.call(&mut store, &[Val::Resource(borrowed)], &mut [])?;
+    borrowed.resource_drop(&mut store)?;
 
     drop_t.call(&mut store, (ResourceDynamic::new_own(1, 2),))?;
 
@@ -1675,37 +1405,6 @@ fn resource_dynamic_not_static() -> Result<()> {
     Ok(())
 }
 
-#[test]
-fn intrinsic_trampolines() -> Result<()> {
-    let engine = super::engine();
-    let mut store = Store::new(&engine, ());
-    let linker = Linker::new(&engine);
-    let c = Component::new(
-        &engine,
-        r#"
-(component
-  (type $r' (resource (rep i32)))
-  (export $r "r" (type $r'))
-
-  (core func $new (canon resource.new $r))
-  (core func $rep (canon resource.rep $r))
-
-  (func (export "new") (param "x" u32) (result (own $r))
-    (canon lift (core func $new)))
-  (func (export "rep") (param "x" (borrow $r)) (result u32)
-    (canon lift (core func $rep)))
-)
-"#,
-    )?;
-    let i = linker.instantiate(&mut store, &c)?;
-    let new = i.get_typed_func::<(u32,), (ResourceAny,)>(&mut store, "new")?;
-    let rep = i.get_typed_func::<(ResourceAny,), (u32,)>(&mut store, "rep")?;
-
-    let r = new.call(&mut store, (42,))?.0;
-    assert!(rep.call(&mut store, (r,)).is_err());
-    Ok(())
-}
-
 #[tokio::test]
 async fn drop_after_sync_lowered_async_host_function() -> Result<()> {
     let mut config = Config::new();
@@ -1737,7 +1436,7 @@ async fn drop_after_sync_lowered_async_host_function() -> Result<()> {
     (func (export "call") async
       (canon lift (core func $i "call")
         async
-        (callback (func $i "cb"))))
+        (callback (core func $i "cb"))))
   )
 
   (component $B
@@ -1779,7 +1478,7 @@ async fn drop_after_sync_lowered_async_host_function() -> Result<()> {
     (func (export "call") async (param "x" (borrow $r))
         (canon lift (core func $i "call")
             async
-            (callback (func $i "cb"))))
+            (callback (core func $i "cb"))))
   )
   (instance $a (instantiate $A (with "f" (func $f))))
   (instance $b (instantiate $B
@@ -1801,5 +1500,618 @@ async fn drop_after_sync_lowered_async_host_function() -> Result<()> {
     let call = i.get_typed_func::<(Resource<u32>,), ()>(&mut store, "call")?;
     let r = Resource::new_borrow(3);
     call.call_async(&mut store, (r,)).await?;
+    Ok(())
+}
+
+mod host_call_cleans_up_borrow {
+    use super::*;
+
+    #[derive(Clone, Copy, Debug)]
+    enum HostAction {
+        Yield,
+        CallWasm,
+    }
+
+    #[derive(Default)]
+    struct State {
+        instance: Option<Instance>,
+        dropped: bool,
+    }
+
+    struct MyType;
+
+    #[tokio::test]
+    async fn host_borrow_yield_and_call_wasm_valid() -> Result<()> {
+        run(&[]).await?;
+        run(&[HostAction::Yield]).await?;
+        run(&[HostAction::CallWasm]).await?;
+        run(&[HostAction::Yield, HostAction::Yield]).await?;
+        run(&[HostAction::Yield, HostAction::CallWasm]).await?;
+        run(&[HostAction::CallWasm, HostAction::Yield]).await?;
+        run(&[HostAction::CallWasm, HostAction::CallWasm]).await?;
+        run(&[
+            HostAction::CallWasm,
+            HostAction::Yield,
+            HostAction::CallWasm,
+        ])
+        .await?;
+        run(&[HostAction::Yield, HostAction::CallWasm, HostAction::Yield]).await?;
+        Ok(())
+    }
+
+    async fn run(actions: &'static [HostAction]) -> Result<()> {
+        let mut config = Config::new();
+        config.wasm_component_model_async(true);
+        let engine = Engine::new(&config)?;
+        let component = Component::new(
+            &engine,
+            r#"
+                (component
+                    (import "r" (type $r (sub resource)))
+                    (import "new" (func $new (result (own $r))))
+                    (import "borrow" (func $borrow async (param "r" (borrow $r))))
+
+                    (core func $new (canon lower (func $new)))
+                    (core func $borrow (canon lower (func $borrow) async))
+                    (core func $drop (canon resource.drop $r))
+                    (core func $task-return (canon task.return))
+                    (core func $waitable-set-new (canon waitable-set.new))
+                    (core func $waitable-set-drop (canon waitable-set.drop))
+                    (core func $waitable-join (canon waitable.join))
+                    (core func $subtask-drop (canon subtask.drop))
+
+                    (core module $m
+                        (import "" "new" (func $new (result i32)))
+                        (import "" "borrow" (func $borrow (param i32) (result i32)))
+                        (import "" "drop" (func $drop (param i32)))
+                        (import "" "task-return" (func $task-return))
+                        (import "" "waitable-set-new" (func $waitable-set-new (result i32)))
+                        (import "" "waitable-set-drop" (func $waitable-set-drop (param i32)))
+                        (import "" "waitable-join" (func $waitable-join (param i32 i32)))
+                        (import "" "subtask-drop" (func $subtask-drop (param i32)))
+
+                        (global $r (mut i32) (i32.const 0))
+                        (global $set (mut i32) (i32.const 0))
+                        (global $subtask (mut i32) (i32.const 0))
+
+                        (func $finish
+                            ;; This succeeds only if returning from `borrow`
+                            ;; restored the lend count on the owned handle.
+                            (call $drop (global.get $r))
+                            (call $waitable-set-drop (global.get $set))
+                            call $task-return)
+
+                        (func (export "run") (result i32)
+                            (local $status i32)
+                            (global.set $r (call $new))
+                            (global.set $set (call $waitable-set-new))
+                            (local.set $status (call $borrow (global.get $r)))
+                            (if (i32.eq
+                                    (i32.and (local.get $status) (i32.const 0xf))
+                                    (i32.const 2 (; RETURNED ;)))
+                                (then
+                                    call $finish
+                                    (return (i32.const 0 (; EXIT ;)))))
+                            (if (i32.ne
+                                    (i32.and (local.get $status) (i32.const 0xf))
+                                    (i32.const 1 (; STARTED ;)))
+                                (then unreachable))
+                            (global.set $subtask
+                                (i32.shr_u (local.get $status) (i32.const 4)))
+                            (call $waitable-join
+                                (global.get $subtask)
+                                (global.get $set))
+                            (i32.or
+                                (i32.const 2 (; WAIT ;))
+                                (i32.shl (global.get $set) (i32.const 4))))
+
+                        (func (export "callback")
+                            (param $event i32) (param $handle i32) (param $result i32)
+                            (result i32)
+                            (if (i32.ne (local.get $event) (i32.const 1 (; SUBTASK ;)))
+                                (then unreachable))
+                            (if (i32.ne (local.get $handle) (global.get $subtask))
+                                (then unreachable))
+                            (if (i32.ne (local.get $result) (i32.const 2 (; RETURNED ;)))
+                                (then unreachable))
+                            (call $subtask-drop (global.get $subtask))
+                            call $finish
+                            i32.const 0 (; EXIT ;))
+
+                        (func (export "reenter") (param i32)
+                            (call $drop (local.get 0))))
+                    (core instance $i (instantiate $m
+                        (with "" (instance
+                            (export "new" (func $new))
+                            (export "borrow" (func $borrow))
+                            (export "drop" (func $drop))
+                            (export "task-return" (func $task-return))
+                            (export "waitable-set-new" (func $waitable-set-new))
+                            (export "waitable-set-drop" (func $waitable-set-drop))
+                            (export "waitable-join" (func $waitable-join))
+                            (export "subtask-drop" (func $subtask-drop))))))
+                    (func (export "run") async
+                        (canon lift (core func $i "run") async
+                            (callback (core func $i "callback"))))
+                    (func (export "reenter") (param "r" (borrow $r))
+                        (canon lift (core func $i "reenter")))
+                )
+            "#,
+        )?;
+
+        let mut store = Store::new(&engine, State::default());
+        let mut linker = Linker::<State>::new(&engine);
+        linker
+            .root()
+            .resource("r", ResourceType::host::<MyType>(), |mut store, _| {
+                store.data_mut().dropped = true;
+                Ok(())
+            })?;
+        linker
+            .root()
+            .func_wrap("new", |_, ()| Ok((Resource::<MyType>::new_own(0),)))?;
+        linker.root().func_wrap_concurrent(
+            "borrow",
+            move |accessor: &Accessor<State>, (r,): (Resource<MyType>,)| {
+                let mut resource = Some(r);
+                Box::pin(async move {
+                    let reenter_func = accessor
+                        .with(|mut s| s.get().instance.unwrap().get_func(s, "reenter").unwrap());
+                    for a in actions {
+                        match a {
+                            HostAction::Yield => tokio::task::yield_now().await,
+                            HostAction::CallWasm => {
+                                let r = resource.take().unwrap();
+                                let any_r = accessor.with(|s| r.try_into_resource_any(s))?;
+                                let params = [Val::Resource(any_r)];
+                                reenter_func
+                                    .call_concurrent(accessor, &params, &mut [])
+                                    .await?;
+                                let [Val::Resource(any_r)] = params else {
+                                    panic!("Unexpected param type");
+                                };
+                                resource =
+                                    Some(accessor.with(|s| any_r.try_into_resource::<MyType>(s))?);
+                            }
+                        }
+                    }
+                    Ok(())
+                })
+            },
+        )?;
+
+        let instance = linker.instantiate_async(&mut store, &component).await?;
+        store.data_mut().instance = Some(instance);
+        let run = instance.get_typed_func::<(), ()>(&mut store, "run")?;
+        run.call_async(&mut store, ()).await?;
+        assert!(store.data().dropped);
+        store.assert_concurrent_state_empty();
+        Ok(())
+    }
+}
+
+mod multiple_host_borrows {
+    use super::*;
+
+    struct R;
+
+    #[derive(Clone, Copy, Debug)]
+    enum Kind {
+        Wrap,
+        New,
+    }
+
+    // `run` creates two borrows and passes several of them to host imports in a
+    // single call: two `borrow` params (`two`) and a `list<borrow>` (`list`).
+    // Lifting the second `borrow` as a `ResourceAny` used to trip
+    // `bail_bug!("deferred host scope has no call context")`. The export is
+    // async-lifted so the call runs through the event loop.
+    const COMPONENT: &str = r#"
+        (component
+            (import "r" (type $r (sub resource)))
+            (import "mk" (func $mk (result (own $r))))
+            (import "two" (func $two async (param "a" (borrow $r)) (param "b" (borrow $r))))
+            (import "list" (func $list async (param "a" (list (borrow $r)))))
+
+            (core module $libc (memory (export "memory") 1))
+            (core instance $libc (instantiate $libc))
+
+            (core func $mk (canon lower (func $mk)))
+            (core func $two (canon lower (func $two)))
+            (core func $list (canon lower (func $list) (memory (core memory $libc "memory"))))
+            (core func $drop (canon resource.drop $r))
+
+            (core module $m
+                (import "" "mk" (func $mk (result i32)))
+                (import "" "two" (func $two (param i32 i32)))
+                (import "" "list" (func $list (param i32 i32)))
+                (import "" "drop" (func $drop (param i32)))
+                (import "libc" "memory" (memory 1))
+
+                (func (export "run")
+                    (local $a i32)
+                    (local $b i32)
+                    (local.set $a (call $mk))
+                    (local.set $b (call $mk))
+
+                    (call $two (local.get $a) (local.get $b))
+
+                    ;; list<borrow<r>> of length 3 at address 8
+                    (i32.store offset=8 (i32.const 0) (local.get $a))
+                    (i32.store offset=12 (i32.const 0) (local.get $b))
+                    (i32.store offset=16 (i32.const 0) (local.get $a))
+                    (call $list (i32.const 8) (i32.const 3))
+
+                    (call $drop (local.get $a))
+                    (call $drop (local.get $b))
+                )
+            )
+            (core instance $i (instantiate $m
+                (with "" (instance
+                    (export "mk" (func $mk))
+                    (export "two" (func $two))
+                    (export "list" (func $list))
+                    (export "drop" (func $drop))
+                ))
+                (with "libc" (instance $libc))
+            ))
+
+            ;; Wrap `run` in an async-lifted export.
+            (alias core export $i "run" (core func $inner-run))
+            (core func $task-return (canon task.return))
+            (core module $w
+                (import "" "run" (func $run))
+                (import "" "task.return" (func $task-return))
+                (func (export "run") (result i32)
+                    (call $run)
+                    (call $task-return)
+                    (i32.const 0)) ;; EXIT
+                (func (export "cb") (param i32 i32 i32) (result i32) unreachable)
+            )
+            (core instance $w (instantiate $w
+                (with "" (instance
+                    (export "run" (func $inner-run))
+                    (export "task.return" (func $task-return))
+                ))
+            ))
+            (func (export "run") async
+                (canon lift (core func $w "run") async (callback (core func $w "cb"))))
+        )
+    "#;
+
+    #[tokio::test]
+    async fn wrap() -> Result<()> {
+        run(Kind::Wrap).await
+    }
+
+    #[tokio::test]
+    async fn new() -> Result<()> {
+        run(Kind::New).await
+    }
+
+    async fn drop_val(store: &wasmtime::component::Accessor<()>, val: &Val) -> Result<()> {
+        match val {
+            Val::Resource(r) => {
+                assert!(!r.owned());
+                r.resource_drop_concurrent(store).await
+            }
+            Val::List(vals) => {
+                for v in vals {
+                    Box::pin(drop_val(store, v)).await?;
+                }
+                Ok(())
+            }
+            _ => panic!("unexpected value {val:?}"),
+        }
+    }
+
+    async fn run(kind: Kind) -> Result<()> {
+        let engine = Engine::default();
+        let component = Component::new(&engine, COMPONENT)?;
+
+        let mut linker = Linker::<()>::new(&engine);
+        let mut root = linker.root();
+        root.resource("r", ResourceType::host::<R>(), |_, _| Ok(()))?;
+        root.func_wrap("mk", |_, (): ()| Ok((Resource::<R>::new_own(42),)))?;
+
+        match kind {
+            Kind::Wrap => {
+                root.func_wrap_concurrent("two", |store, (a, b): (ResourceAny, ResourceAny)| {
+                    Box::pin(async move {
+                        a.resource_drop_concurrent(store).await?;
+                        b.resource_drop_concurrent(store).await?;
+                        Ok(())
+                    })
+                })?;
+                root.func_wrap_concurrent("list", |store, (list,): (Vec<ResourceAny>,)| {
+                    Box::pin(async move {
+                        assert_eq!(list.len(), 3);
+                        for r in list {
+                            r.resource_drop_concurrent(store).await?;
+                        }
+                        Ok(())
+                    })
+                })?;
+            }
+            Kind::New => {
+                for name in ["two", "list"] {
+                    root.func_new_concurrent(name, |store, _ty, params, _results| {
+                        Box::pin(async move {
+                            for p in params {
+                                drop_val(store, p).await?;
+                            }
+                            Ok(())
+                        })
+                    })?;
+                }
+            }
+        }
+
+        let mut store = Store::new(&engine, ());
+        let instance = linker.instantiate_async(&mut store, &component).await?;
+        let run = instance.get_typed_func::<(), ()>(&mut store, "run")?;
+        run.call_async(&mut store, ()).await?;
+        store.assert_concurrent_state_empty();
+        Ok(())
+    }
+}
+
+#[test]
+fn reenter_during_host_dtor_and_trap() -> Result<()> {
+    struct MyType;
+
+    let engine = super::engine();
+    let component = Component::new(
+        &engine,
+        r#"
+(component
+  (import "t" (type $t (sub resource)))
+  (import "new" (func $new (result (own $t))))
+  (core func $new (canon lower (func $new)))
+  (core func $drop (canon resource.drop $t))
+
+  (core module $m
+    (import "" "new" (func $new (result i32)))
+    (import "" "drop" (func $drop (param i32)))
+
+    (func (export "run")
+      (call $drop (call $new))
+      unreachable)
+    (func (export "trap")
+      unreachable)
+  )
+  (core instance $m (instantiate $m
+    (with "" (instance
+      (export "new" (func $new))
+      (export "drop" (func $drop))
+    ))
+  ))
+
+  (func (export "run") (canon lift (core func $m "run")))
+  (func (export "trap") (canon lift (core func $m "trap")))
+)
+"#,
+    )?;
+
+    let mut store = Store::new(&engine, None);
+    let mut linker = Linker::new(&engine);
+    linker.root().resource(
+        "t",
+        ResourceType::host::<MyType>(),
+        |mut store: StoreContextMut<'_, Option<TypedFunc<(), ()>>>, _| {
+            let func = store.data().unwrap();
+            assert!(func.call(&mut store, ()).is_err());
+            Ok(())
+        },
+    )?;
+    linker
+        .root()
+        .func_wrap("new", |_, ()| Ok((Resource::<MyType>::new_own(1),)))?;
+
+    let instance = linker.instantiate(&mut store, &component)?;
+    let run = instance.get_typed_func::<(), ()>(&mut store, "run")?;
+    *store.data_mut() = Some(instance.get_typed_func::<(), ()>(&mut store, "trap")?);
+    let err = run.call(&mut store, ()).unwrap_err();
+    assert_eq!(err.downcast::<Trap>()?, Trap::CannotEnterComponent);
+
+    Ok(())
+}
+
+#[test]
+fn host_dtor_swallows_trap_then_adapter_call() -> Result<()> {
+    struct MyType;
+
+    let engine = super::engine();
+    let provider = Component::new(
+        &engine,
+        r#"
+(component
+  (core module $m (func (export "close") unreachable))
+  (core instance $m (instantiate $m))
+  (func (export "close") (canon lift (core func $m "close"))))
+"#,
+    )?;
+    let app = Component::new(
+        &engine,
+        r#"
+(component
+  (import "t" (type $t (sub resource)))
+  (import "new" (func $new (result (own $t))))
+  (import "log" (func $log))
+
+  (component $logger
+    (import "log" (func $log))
+    (core func $log (canon lower (func $log)))
+    (core module $m
+      (import "" "log" (func $log))
+      (func (export "log") (call $log)))
+    (core instance $m (instantiate $m (with "" (instance (export "log" (func $log))))))
+    (func (export "log") (canon lift (core func $m "log"))))
+
+  (component $main
+    (import "t" (type $t (sub resource)))
+    (import "new" (func $new (result (own $t))))
+    (import "log" (func $log))
+    (core func $new (canon lower (func $new)))
+    (core func $drop (canon resource.drop $t))
+    (core func $log (canon lower (func $log)))
+    (core module $m
+      (import "" "new" (func $new (result i32)))
+      (import "" "drop" (func $drop (param i32)))
+      (import "" "log" (func $log))
+      (func (export "run")
+        (call $drop (call $new))
+        (call $log)))
+    (core instance $m (instantiate $m
+      (with "" (instance
+        (export "new" (func $new))
+        (export "drop" (func $drop))
+        (export "log" (func $log))))))
+    (func (export "run") (canon lift (core func $m "run"))))
+
+  (instance $logger (instantiate $logger (with "log" (func $log))))
+  (instance $main (instantiate $main
+    (with "t" (type $t))
+    (with "new" (func $new))
+    (with "log" (func $logger "log"))))
+  (export "run" (func $main "run")))
+"#,
+    )?;
+
+    let mut store = Store::new(&engine, None);
+    let provider = Linker::new(&engine).instantiate(&mut store, &provider)?;
+    *store.data_mut() = Some(provider.get_typed_func::<(), ()>(&mut store, "close")?);
+
+    let mut linker = Linker::new(&engine);
+    linker.root().resource(
+        "t",
+        ResourceType::host::<MyType>(),
+        |mut store: StoreContextMut<'_, Option<TypedFunc<(), ()>>>, _| {
+            let func = store.data().unwrap();
+            assert!(func.call(&mut store, ()).is_err());
+            Ok(())
+        },
+    )?;
+    linker
+        .root()
+        .func_wrap("new", |_, ()| Ok((Resource::<MyType>::new_own(1),)))?;
+    linker.root().func_wrap("log", |_, ()| -> Result<()> {
+        panic!("guest kept running")
+    })?;
+
+    let app = linker.instantiate(&mut store, &app)?;
+    let run = app.get_typed_func::<(), ()>(&mut store, "run")?;
+    let err = run.call(&mut store, ()).unwrap_err();
+    assert_eq!(err.downcast::<Trap>()?, Trap::CannotEnterComponent);
+
+    Ok(())
+}
+
+#[test]
+fn host_drops_guest_resource_and_trap() -> Result<()> {
+    let engine = super::engine();
+    let component = Component::new(
+        &engine,
+        r#"
+(component
+  (import "f" (func $f))
+  (core module $d (func (export "dtor") (param i32) unreachable))
+  (core instance $d (instantiate $d))
+  (type $r' (resource (rep i32) (dtor (core func $d "dtor"))))
+  (export $r "r" (type $r'))
+  (core func $new (canon resource.new $r))
+  (core func $f (canon lower (func $f)))
+  (core module $m
+    (import "" "new" (func $new (param i32) (result i32)))
+    (import "" "f" (func $f))
+    (func (export "make") (result i32) (call $new (i32.const 1)))
+    (func (export "run") (call $f) unreachable))
+  (core instance $m (instantiate $m (with "" (instance
+    (export "new" (func $new))
+    (export "f" (func $f))))))
+  (func (export "make") (result (own $r)) (canon lift (core func $m "make")))
+  (func (export "run") (canon lift (core func $m "run"))))
+"#,
+    )?;
+
+    let mut store = Store::new(&engine, None::<ResourceAny>);
+    let mut linker = Linker::new(&engine);
+    linker.root().func_wrap(
+        "f",
+        |mut store: StoreContextMut<'_, Option<ResourceAny>>, (): ()| -> Result<()> {
+            let resource = store.data_mut().take().unwrap();
+            assert!(resource.resource_drop(&mut store).is_err());
+            Ok(())
+        },
+    )?;
+    let instance = linker.instantiate(&mut store, &component)?;
+    let make = instance.get_typed_func::<(), (ResourceAny,)>(&mut store, "make")?;
+    let (resource,) = make.call(&mut store, ())?;
+    *store.data_mut() = Some(resource);
+    let run = instance.get_typed_func::<(), ()>(&mut store, "run")?;
+    let err = run.call(&mut store, ()).unwrap_err();
+    assert_eq!(err.downcast::<Trap>()?, Trap::CannotEnterComponent);
+    Ok(())
+}
+
+#[test]
+fn host_lowers_borrow_after_trap() -> Result<()> {
+    let engine = super::engine();
+    let component = Component::new(
+        &engine,
+        r#"
+(component
+  (import "t" (type $t (sub resource)))
+  (import "f" (func $f))
+  (core func $f (canon lower (func $f)))
+  (core module $m
+    (import "" "f" (func $f))
+    (func (export "trap") unreachable)
+    (func (export "take") (param i32))
+    (func (export "run") (call $f)))
+  (core instance $m (instantiate $m (with "" (instance (export "f" (func $f))))))
+  (func (export "trap") (canon lift (core func $m "trap")))
+  (func (export "take") (param "r" (borrow $t))
+    (canon lift (core func $m "take")))
+  (func (export "run") (canon lift (core func $m "run"))))
+"#,
+    )?;
+
+    struct MyType;
+
+    #[derive(Default)]
+    struct State {
+        trap: Option<TypedFunc<(), ()>>,
+        take: Option<TypedFunc<(Resource<MyType>,), ()>>,
+    }
+
+    let mut store = Store::new(&engine, State::default());
+    let mut linker = Linker::new(&engine);
+    linker
+        .root()
+        .resource("t", ResourceType::host::<MyType>(), |_, _| Ok(()))?;
+    linker.root().func_wrap(
+        "f",
+        |mut store: StoreContextMut<'_, State>, (): ()| -> Result<()> {
+            let trap = store.data().trap.unwrap();
+            let take = store.data().take.unwrap();
+            let err = trap.call(&mut store, ()).unwrap_err();
+            assert_eq!(err.downcast::<Trap>()?, Trap::UnreachableCodeReached);
+            let err = take
+                .call(&mut store, (Resource::new_borrow(1),))
+                .unwrap_err();
+            assert_eq!(err.downcast::<Trap>()?, Trap::CannotEnterComponent);
+            Ok(())
+        },
+    )?;
+    let instance = linker.instantiate(&mut store, &component)?;
+    store.data_mut().trap = Some(instance.get_typed_func(&mut store, "trap")?);
+    store.data_mut().take = Some(instance.get_typed_func(&mut store, "take")?);
+    let run = instance.get_typed_func::<(), ()>(&mut store, "run")?;
+
+    // What exactly happens here is a bit up for grabs given that the
+    // `new_borrow` above was never dropped, but no matter what this should be
+    // some form of error which doesn't panic or anything like that.
+    run.call(&mut store, ()).unwrap_err();
     Ok(())
 }
