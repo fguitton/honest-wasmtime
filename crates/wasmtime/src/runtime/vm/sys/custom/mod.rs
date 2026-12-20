@@ -16,11 +16,11 @@
 // `unused_dependencies` lint.
 #[cfg(target_vendor = "apple")]
 use mach2 as _;
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(target_vendor = "teaclave")))]
 use memfd as _;
 #[cfg(windows)]
 use windows_sys as _;
-#[cfg(unix)]
+#[cfg(all(unix, not(target_vendor = "teaclave")))]
 use {libc as _, rustix as _};
 
 #[cfg(has_virtual_memory)]

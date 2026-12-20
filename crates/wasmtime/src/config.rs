@@ -5059,6 +5059,11 @@ fn detect_host_feature(feature: &str) -> Option<bool> {
             "avx" => Some(std::is_x86_feature_detected!("avx")),
             "avx2" => Some(std::is_x86_feature_detected!("avx2")),
             "fma" => Some(std::is_x86_feature_detected!("fma")),
+            // Teaclave's feature detector has no AVX-VNNI probe. Reject code
+            // requiring that extension even when the host CPU supports it.
+            #[cfg(target_vendor = "teaclave")]
+            "avxvnni" => Some(false),
+            #[cfg(not(target_vendor = "teaclave"))]
             "avxvnni" => Some(std::is_x86_feature_detected!("avxvnni")),
             "bmi1" => Some(std::is_x86_feature_detected!("bmi1")),
             "bmi2" => Some(std::is_x86_feature_detected!("bmi2")),
