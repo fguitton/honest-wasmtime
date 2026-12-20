@@ -1,4 +1,6 @@
-;;! flags = "-O signals-based-traps=n -W max-wasm-stack=4096 -W async-stack-size=131072"
+;;! signals_based_traps = false
+;;! max_wasm_stack = 4096
+;;! async_stack_size = 131072
 
 ;; Tests that a stack overflow is reported as a trap, with signals-based traps
 ;; disabled, when the function's frame is bigger than the entire native stack:

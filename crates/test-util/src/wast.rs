@@ -307,6 +307,9 @@ macro_rules! define_test_config {
         #[serde(deny_unknown_fields)]
         pub struct TestConfig {
             $(pub $option: Option<bool>,)*
+            pub signals_based_traps: Option<bool>,
+            pub max_wasm_stack: Option<usize>,
+            pub async_stack_size: Option<usize>,
         }
 
         impl TestConfig {
@@ -400,7 +403,8 @@ impl Compiler {
             }
 
             Compiler::Winch => {
-                if config.gc()
+                if config.signals_based_traps == Some(false)
+                    || config.gc()
                     || config.tail_call()
                     || config.function_references()
                     || config.gc()
@@ -532,10 +536,6 @@ impl WastTest {
                 "misc_testsuite/mutable_externref_globals.wast",
                 "misc_testsuite/no-mixup-stack-maps.wast",
                 "misc_testsuite/no-panic.wast",
-                // Winch requires signals-based traps.
-                "misc_testsuite/stack-overflow-big-frame-recursion.wast",
-                "misc_testsuite/stack-overflow-big-frame-tiny-stack.wast",
-                "misc_testsuite/stack-overflow-many-results.wast",
                 "misc_testsuite/simple_ref_is_null.wast",
             ];
 

@@ -1,4 +1,5 @@
-;;! flags = "-O signals-based-traps=n -W max-wasm-stack=524288"
+;;! signals_based_traps = false
+;;! max_wasm_stack = 524288
 
 ;; Like `stack-overflow-big-frame-tiny-stack.wast`, but the stack is big enough
 ;; for a few frames before overflowing, so that the overflow is detected in a

@@ -59,7 +59,19 @@ pub fn apply_test_config(config: &mut Config, test_config: &wast::TestConfig) {
         hogs_memory: _,
         gc_types: _,
         spec_test: _,
+        signals_based_traps,
+        max_wasm_stack,
+        async_stack_size,
     } = *test_config;
+    if let Some(enabled) = signals_based_traps {
+        config.signals_based_traps(enabled);
+    }
+    if let Some(bytes) = max_wasm_stack {
+        config.max_wasm_stack(bytes);
+    }
+    if let Some(bytes) = async_stack_size {
+        config.async_stack_size(bytes);
+    }
     // Note that all of these proposals/features are currently default-off to
     // ensure that we annotate all tests accurately with what features they
     // need, even in the future when features are stabilized.
