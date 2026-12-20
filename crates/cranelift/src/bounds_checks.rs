@@ -176,8 +176,7 @@ fn bounds_check_field_access(
     let pointer_bit_width = u16::try_from(env.pointer_type().bits()).unwrap();
 
     let clif_memory_traps_enabled = env.clif_memory_traps_enabled();
-    let spectre_mitigations_enabled =
-        env.heap_access_spectre_mitigation() && clif_memory_traps_enabled;
+    let spectre_mitigations_enabled = env.heap_access_spectre_mitigation();
 
     let host_page_size_log2 = env.target_config().page_size_align_log2;
     let memory_tunables = heap.memory_tunables(env.tunables());
@@ -203,10 +202,12 @@ fn bounds_check_field_access(
         trap,
     );
 
-    let oob_behavior = if spectre_mitigations_enabled {
+    let oob_behavior = if spectre_mitigations_enabled && clif_memory_traps_enabled {
         OobBehavior::ConditionallyLoadFromZero {
             select_spectre_guard: true,
         }
+    } else if spectre_mitigations_enabled {
+        OobBehavior::ExplicitTrapAndSpectreGuard
     } else if env.load_from_zero_allowed() {
         OobBehavior::ConditionallyLoadFromZero {
             select_spectre_guard: false,
@@ -563,6 +564,12 @@ fn cast_index_to_pointer_ty(
 enum OobBehavior {
     /// An explicit `trapnz` instruction should be used.
     ExplicitTrap,
+    /// An explicit `trapnz` instruction, and on top of it a
+    /// `select_spectre_guard` that forces the address to NULL when the access
+    /// is out of bounds. The trap is the architectural bounds check; the NULL
+    /// address is reached only on a mispredicted path past it, so no signal
+    /// handler is needed.
+    ExplicitTrapAndSpectreGuard,
     /// A load from NULL should be issued if the address is out-of-bounds.
     ConditionallyLoadFromZero {
         /// Whether or not to use `select_spectre_guard` to choose the address
@@ -589,12 +596,19 @@ fn explicit_check_oob_condition_and_compute_addr(
     oob_condition: ir::Value,
     trap: ir::TrapCode,
 ) -> ir::Value {
-    if let OobBehavior::ExplicitTrap = oob_behavior {
+    if let OobBehavior::ExplicitTrap | OobBehavior::ExplicitTrapAndSpectreGuard = oob_behavior {
         env.trapnz(builder, oob_condition, trap);
     }
     let addr_ty = env.pointer_type();
 
     let mut addr = compute_addr(&mut builder.cursor(), heap, addr_ty, index, offset);
+
+    if let OobBehavior::ExplicitTrapAndSpectreGuard = oob_behavior {
+        let null = builder.ins().iconst(addr_ty, 0);
+        addr = builder
+            .ins()
+            .select_spectre_guard(oob_condition, null, addr);
+    }
 
     if let OobBehavior::ConditionallyLoadFromZero {
         select_spectre_guard,

@@ -484,12 +484,22 @@ information about this check\
                 }
             }
 
+            // Native code must carry its Spectre guards on every memory and
+            // table access; precompiled code without them is refused rather
+            // than loaded. Pulley interprets its bytecode and keeps them off.
+            "enable_heap_access_spectre_mitigation" | "enable_table_access_spectre_mitigation" => {
+                target.is_pulley() || *value == FlagValue::Bool(true)
+            }
+
+            // LICM may hoist work out of a loop block that fuel accounting
+            // charges only inside it, so code that consumes fuel must have
+            // been compiled without it.
+            "enable_licm" => !self.tunables().consume_fuel || *value == FlagValue::Bool(false),
+
             // These settings don't affect the interface or functionality of
             // the module itself, so their configuration values shouldn't
             // matter.
-            "enable_heap_access_spectre_mitigation"
-            | "enable_table_access_spectre_mitigation"
-            | "enable_nan_canonicalization"
+            "enable_nan_canonicalization"
             | "enable_float"
             | "enable_verifier"
             | "regalloc_checker"

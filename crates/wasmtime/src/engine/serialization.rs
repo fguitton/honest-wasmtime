@@ -604,6 +604,61 @@ mod test {
         Ok(())
     }
 
+    fn assert_shared_flag_refused(engine: &Engine, name: &'static str, value: bool) -> Result<()> {
+        let mut metadata = Metadata::new(engine)?;
+        metadata.shared_flags.push((name, FlagValue::Bool(value)))?;
+        let Err(e) = metadata.check_compatible(engine) else {
+            panic!("{name}={value} was accepted");
+        };
+        assert_contains(
+            &e,
+            "compilation settings of module incompatible with native host",
+        );
+        assert_contains(
+            &e,
+            &format!("setting {name:?} is configured to Bool({value}) which is not supported"),
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(not(miri))]
+    fn test_spectre_mitigations_required() -> Result<()> {
+        for signals_based_traps in [true, false] {
+            let mut config = Config::new();
+            config.signals_based_traps(signals_based_traps);
+            let engine = Engine::new(&config)?;
+            if engine.is_pulley() {
+                return Ok(());
+            }
+            Metadata::new(&engine)?.check_compatible(&engine)?;
+            for name in [
+                "enable_heap_access_spectre_mitigation",
+                "enable_table_access_spectre_mitigation",
+            ] {
+                assert_shared_flag_refused(&engine, name, false)?;
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(not(miri))]
+    fn test_licm_refused_with_fuel() -> Result<()> {
+        let engine = Engine::default();
+        let mut metadata = Metadata::new(&engine)?;
+        metadata
+            .shared_flags
+            .push(("enable_licm", FlagValue::Bool(true)))?;
+        metadata.check_compatible(&engine)?;
+
+        let mut config = Config::new();
+        config.consume_fuel(true);
+        let engine = Engine::new(&config)?;
+        Metadata::new(&engine)?.check_compatible(&engine)?;
+        assert_shared_flag_refused(&engine, "enable_licm", true)
+    }
+
     #[test]
     fn test_isa_flags_mismatch() -> Result<()> {
         let engine = Engine::default();

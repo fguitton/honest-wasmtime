@@ -62,6 +62,39 @@ fn test_module_serialize_simple() -> Result<()> {
 
 #[test]
 #[cfg_attr(miri, ignore)]
+fn test_spectre_unguarded_code_refused() -> Result<()> {
+    let wat = "(module (memory 1) (table 1 funcref) (func (export \"run\") (result i32) i32.const 0 i32.load))";
+    for signals_based_traps in [true, false] {
+        let mut config = Config::new();
+        config.signals_based_traps(signals_based_traps);
+        let engine = Engine::new(&config)?;
+        if engine.is_pulley() {
+            return Ok(());
+        }
+        let guarded = engine.precompile_module(wat.as_bytes())?;
+        unsafe { Module::deserialize(&engine, &guarded)? };
+
+        for flag in [
+            "enable_heap_access_spectre_mitigation",
+            "enable_table_access_spectre_mitigation",
+        ] {
+            let mut unguarded = config.clone();
+            unsafe {
+                unguarded.cranelift_flag_set(flag, "false");
+            }
+            let buffer = Engine::new(&unguarded)?.precompile_module(wat.as_bytes())?;
+            let Err(e) = (unsafe { Module::deserialize(&engine, &buffer) }) else {
+                bail!("{flag}=false code was accepted");
+            };
+            let message = format!("{e:?}");
+            assert!(message.contains(flag), "{message}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
 fn test_module_serialize_fail() -> Result<()> {
     let buffer = serialize(
         &Engine::default(),
