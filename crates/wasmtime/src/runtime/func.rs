@@ -1219,7 +1219,7 @@ impl Func {
         // heap, since that would invalidate them.
         for ((i, slot), val) in results.iter_mut().enumerate().zip(&values_vec) {
             let ty = ty.results().nth(i).unwrap();
-            *slot = unsafe { Val::from_raw_unrooted_(store.0, *val, &ty) };
+            *slot = unsafe { Val::from_raw_unrooted_(store.0, *val, &ty)? };
         }
         values_vec.truncate(0);
         store.0.save_wasm_val_raw_storage(values_vec);
@@ -1598,18 +1598,29 @@ impl EntryStoreContext {
             // If this is a recursive call, e.g. our stack limit is already set,
             // then we may be able to keep the previous limit.
             //
-            // Synchronous recursive calls typically happen on the same native
-            // stack, in which case the previous limit still applies.
+            // Recursive calls typically happen on the same native stack, in
+            // which case the previous limit still applies. This ensures that
+            // the max-wasm-stack configuration value can be computed relative
+            // to the size of a stack itself and used as a general guideline.
+            // This does mean that max-wasm-stack is not
+            // stack-for-each-activation, and that's intentional.
             //
             // However, a host function _may_ re-enter wasm on a different stack
             // (by sending the `Store` to another thread, or using
             // `stacker::maybe_grow`). If the limit we've just computed is above
             // the previous one, then we've reentered on a stack at a higher
-            // address. So we only keep the existing limit if we're in a
-            // synchronous call _and_ the limit computed from our current sp is
-            // below the previous one. If we've reentered on a stack at a lower
-            // address then we might overflow early, but that's safe.
-            if prev_stack != usize::MAX && wasm_stack_limit <= prev_stack && !store.0.can_block() {
+            // address. So we only keep the existing limit if the limit computed
+            // from our current sp is below the previous one. If we've reentered
+            // on a stack at a lower address then we might overflow early, but
+            // that's safe.
+            //
+            // Note that fibers aren't really handled here at all, and that's
+            // intentional. Fibers manage the store stack limit themselves when
+            // they're suspended and resumed meaning it doesn't need explicit
+            // management here. When a fiber is started the initial limit is
+            // `usize::MAX`, and upon suspension it's restored to `usize::MAX`,
+            // meaning no special care is needed to handle fibers here.
+            if prev_stack != usize::MAX && wasm_stack_limit <= prev_stack {
                 stack_limit = None;
             } else {
                 unsafe { *limit = wasm_stack_limit };
@@ -1980,7 +1991,12 @@ pub unsafe trait WasmTyList {
     // This function is unsafe as it's up to the caller to ensure that `values` are
     // valid for this given type.
     #[doc(hidden)]
-    unsafe fn load(store: &mut AutoAssertNoGc<'_>, values: &mut [MaybeUninit<ValRaw>]) -> Self;
+    unsafe fn load(
+        store: &mut AutoAssertNoGc<'_>,
+        values: &mut [MaybeUninit<ValRaw>],
+    ) -> Result<Self>
+    where
+        Self: Sized;
 
     #[doc(hidden)]
     fn may_gc() -> bool;
@@ -1997,18 +2013,18 @@ macro_rules! impl_wasm_ty_list {
                 IntoIterator::into_iter([$($args::valtype(),)*])
             }
 
-            unsafe fn load(_store: &mut AutoAssertNoGc<'_>, _values: &mut [MaybeUninit<ValRaw>]) -> Self {
+            unsafe fn load(_store: &mut AutoAssertNoGc<'_>, _values: &mut [MaybeUninit<ValRaw>]) -> Result<Self> {
                 let mut _cur = 0;
-                ($({
+                Ok(($({
                     debug_assert!(_cur < _values.len());
                     // SAFETY: this function's own contract means that `_values`
                     // is appropriately sized/typed for the internal loads.
                     unsafe {
                         let ptr = _values.get_unchecked(_cur).assume_init_ref();
                         _cur += 1;
-                        $args::load(_store, ptr)
+                        $args::load(_store, ptr)?
                     }
-                },)*)
+                },)*))
             }
 
             fn may_gc() -> bool {
@@ -2582,7 +2598,7 @@ impl HostFunc {
 
         let mut store = AutoAssertNoGc::new(store);
         for (i, ty) in ty.params().enumerate() {
-            val_vec.push(unsafe { Val::_from_raw(&mut store, params[i].assume_init(), &ty) })?;
+            val_vec.push(unsafe { Val::_from_raw(&mut store, params[i].assume_init(), &ty)? })?;
         }
 
         val_vec.try_extend((0..ty.results().len()).map(|_| Val::null_func_ref()))?;
@@ -2632,7 +2648,7 @@ impl HostFunc {
         let ctx = Self::vmctx_sync(engine, ty, move |mut caller, args| {
             // SAFETY: `args` matching `ty` is provided by `HostFunc` and
             // wasmtime's ambient correctness.
-            let params = unsafe { Self::load_typed_params(caller.store.0, args) };
+            let params = unsafe { Self::load_typed_params(caller.store.0, args)? };
             let ret = func(caller.sub_caller(), params).into_fallible();
             // SAFETY: `args` matching `ty` is provided by `HostFunc` and
             // wasmtime's ambient correctness.
@@ -2661,7 +2677,7 @@ impl HostFunc {
             Box::new(async move {
                 // SAFETY: `args` matching `ty` is provided by `HostFunc` and
                 // wasmtime's ambient correctness.
-                let params = unsafe { Self::load_typed_params(caller.store.0, args) };
+                let params = unsafe { Self::load_typed_params(caller.store.0, args)? };
                 let ret = core::pin::Pin::from(func(caller.sub_caller(), params)).await;
                 // SAFETY: `args` matching `ty` is provided by `HostFunc` and
                 // wasmtime's ambient correctness.
@@ -2676,7 +2692,10 @@ impl HostFunc {
     /// # Safety
     ///
     /// Requires that `params` matches the parameters loaded by `P`.
-    unsafe fn load_typed_params<P>(store: &mut StoreOpaque, params: &mut [MaybeUninit<ValRaw>]) -> P
+    unsafe fn load_typed_params<P>(
+        store: &mut StoreOpaque,
+        params: &mut [MaybeUninit<ValRaw>],
+    ) -> Result<P>
     where
         P: WasmTyList,
     {

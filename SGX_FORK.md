@@ -1,8 +1,8 @@
 # Honest Wasmtime fork guide
 
 The [workspace](Cargo.toml) is based on upstream
-[52.0.0-rc.1](https://github.com/bytecodealliance/wasmtime/releases/tag/v52.0.0-rc.1)
-(`452fe4fd5fcc01f8a7b8e5338cebea1d573c82b0`). Identify a build by the fork
+[52.0.1](https://github.com/bytecodealliance/wasmtime/releases/tag/v52.0.1)
+(`f2806c6e85233af950703a0b7df4a804458563ed`). Identify a build by the fork
 revision, lockfile, compiler, target and Cargo features. The upstream version
 alone cannot identify the ABI or establish deployment status.
 
